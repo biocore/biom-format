@@ -1,6 +1,13 @@
 BIOM-Format ChangeLog
 =====================
 
+Unreleased
+----------
+
+Bug fixes:
+
+* `Table.to_dataframe()` preserves implicit zeros when building a sparse DataFrame with pandas 3.0. See issue [#1001](https://github.com/biocore/biom-format/issues/1001).
+
 biom-2.1.18
 -----------
 
