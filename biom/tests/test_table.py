@@ -1594,18 +1594,18 @@ class TableTests(TestCase):
              'tree': ('newick', '((4:0.1,5:0.1):0.2,(6:0.1,7:0.1):0.2):0.3;')})
 
     def test_to_dataframe(self):
-        mat = csr_matrix(np.array([[0.0, 1.0, 2.0],
-                                   [3.0, 4.0, 5.0]]))
-        exp = pd.DataFrame.sparse.from_spmatrix(mat,
-                                                index=['O1', 'O2'],
-                                                columns=['S1', 'S2', 'S3'])
+        exp = pd.DataFrame([[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]],
+                           index=['O1', 'O2'],
+                           columns=['S1', 'S2', 'S3'])
         obs = example_table.to_dataframe()
+        pdt.assert_frame_equal(obs.sparse.to_dense(), exp)
 
-        # assert frame equal between sparse and dense frames wasn't working
-        # as expected
-        npt.assert_equal(obs.values, exp.values)
-        self.assertTrue(all(obs.index == exp.index))
-        self.assertTrue(all(obs.columns == exp.columns))
+    def test_to_dataframe_preserves_explicit_nan(self):
+        table = Table(np.array([[0.0, np.nan], [3.0, 0.0]]),
+                      ['O1', 'O2'], ['S1', 'S2'])
+        obs = table.to_dataframe()
+        pdt.assert_frame_equal(obs.sparse.to_dense(),
+                               table.to_dataframe(dense=True))
 
     def test_to_dataframe_is_sparse(self):
         df = example_table.to_dataframe()

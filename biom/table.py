@@ -4347,13 +4347,14 @@ html
 
         import pandas as pd
         if dense:
-            mat = self.matrix_data.toarray()
-            constructor = pd.DataFrame
-        else:
-            mat = self.matrix_data.copy()
-            constructor = partial(pd.DataFrame.sparse.from_spmatrix)
+            return pd.DataFrame(self.matrix_data.toarray(),
+                                index=index, columns=columns)
 
-        return constructor(mat, index=index, columns=columns)
+        mat = self.matrix_data.copy()
+        frame = pd.DataFrame.sparse.from_spmatrix(
+            mat, index=index, columns=columns)
+        # Pandas 3.0 uses NaN for implicit entries in float sparse matrices.
+        return frame.astype(pd.SparseDtype(mat.dtype, fill_value=0))
 
     def to_anndata(self, dense=False, dtype="float32", transpose=True):
         """Convert Table to AnnData format
