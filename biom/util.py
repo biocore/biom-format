@@ -343,30 +343,20 @@ def safe_md5(open_file, block_size=2 ** 20):
     function to port it to the BIOM Format project (and keep it under BIOM's
     BSD license).
     """
-    data = True
     result = md5()
-
-    # While a little hackish, this allows this code to
-    # safely work either with a file object or a list of lines.
     if hasattr(open_file, 'read'):
-        data_getter = open_file.read
-        data_getter_i = block_size
+        while True:
+            data = open_file.read(block_size)
+            if not data:
+                break
+            result.update(data.encode('utf-8'))
     elif isinstance(open_file, list):
-        def f(i):
-            try:
-                return open_file.pop(i)
-            except IndexError:
-                return None
-        data_getter = f
-        data_getter_i = 0
+        for line in open_file:
+            result.update(line.encode('utf-8'))
     else:
         raise TypeError("safe_md5 can only handle a file handle or list of "
                         "lines but recieved %r." % type(open_file))
 
-    while data:
-        data = data_getter(data_getter_i)
-        if data:
-            result.update(data.encode('utf-8'))
     return result.hexdigest()
 
 

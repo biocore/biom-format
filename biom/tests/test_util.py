@@ -239,6 +239,11 @@ class UtilTests(TestCase):
         self.assertEqual(actual[4], {'Sample1': 2, 'Sample2': 3, 'Sample3': 4,
                                      'Sample4': 2, 'Sample5': 1, 'Sample6': 3})
 
+    def test_safe_md5_empty_chunk(self):
+        lines = ['fo', '', 'o\n']
+        self.assertEqual(safe_md5(lines), 'd3b07384d113edec49eaa6238ad5ff00')
+        self.assertEqual(lines, ['fo', '', 'o\n'])
+
     def test_safe_md5(self):
         """Make sure we have the expected md5 with varied input types
 
