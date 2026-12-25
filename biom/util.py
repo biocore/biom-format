@@ -30,7 +30,7 @@ except ImportError:
     H5PY_VLEN_STR = None
     H5PY_VLEN_UNICODE = None
 
-from numpy import mean, median, min, max
+from numpy import asarray, mean, median, min, max
 
 __author__ = "Daniel McDonald"
 __copyright__ = "Copyright 2011-2020, The BIOM Format Development Team"
@@ -314,12 +314,12 @@ def compute_counts_per_sample_stats(table, binary_counts=False):
     permission from the authors of this function to port it to the BIOM Format
     project (and keep it under BIOM's BSD license).
     """
-    sample_counts = {}
-    for count_vector, sample_id, metadata in table.iter():
-        if binary_counts:
-            sample_counts[sample_id] = (count_vector != 0).sum()
-        else:
-            sample_counts[sample_id] = float(count_vector.sum())
+    if binary_counts:
+        # Count nonzero values, not stored entries (which can include zeros).
+        totals = asarray((table.matrix_data != 0).sum(axis=0)).ravel()
+    else:
+        totals = map(float, table.sum(axis='sample'))
+    sample_counts = dict(zip(table.ids(axis='sample'), totals))
     counts = list(sample_counts.values())
 
     if len(counts) == 0:
