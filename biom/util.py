@@ -439,7 +439,7 @@ def biom_open(fp, permission='r'):
         mode = 'rb' if permission in ['U', 'r'] else permission
     elif mode in ['w', 'wb'] and str(fp).endswith('.gz'):
         def opener(fp, mode):  # noqa
-            codecs.getwriter('utf-8')(gzip_open(fp, mode))
+            return codecs.getwriter('utf-8')(gzip_open(fp, mode))
     elif mode in ['U', 'r', 'rb'] and h5py.is_hdf5(fp):
         opener = h5py.File
         mode = 'r' if permission == 'U' else permission
