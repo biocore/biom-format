@@ -9,7 +9,7 @@
 
 import os
 import inspect
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import io
 import codecs
 import functools
@@ -223,12 +223,12 @@ def load_biom_config():
         biom_config_home_fp = home_dir + '/.biom_config'
         biom_config_fps.append(biom_config_home_fp)
 
-    biom_config_files = []
-    for biom_config_fp in biom_config_fps:
-        if exists(biom_config_fp):
-            biom_config_files.append(open(biom_config_fp))
-
-    return parse_biom_config_files(biom_config_files)
+    with ExitStack() as stack:
+        biom_config_files = []
+        for biom_config_fp in biom_config_fps:
+            if exists(biom_config_fp):
+                biom_config_files.append(stack.enter_context(open(biom_config_fp)))
+        return parse_biom_config_files(biom_config_files)
 
 
 def get_biom_project_dir():
