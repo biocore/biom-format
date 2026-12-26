@@ -592,13 +592,15 @@ def biom_meta_to_string(metadata, replace_str=':'):
     if isinstance(metadata, str):
         return metadata.replace(';', replace_str)
     elif isinstance(metadata, list):
-        transtab = bytes.maketrans(';|', ''.join([replace_str, replace_str]))
+        if not metadata:
+            return ''
+        transtab = str.maketrans({';': replace_str, '|': replace_str})
         # metadata is list of lists
         if isinstance(metadata[0], list):
             new_metadata = []
             for x in metadata:
                 # replace erroneus delimiters
-                values = [y.strip().trans(transtab) for y in x]
+                values = [y.strip().translate(transtab) for y in x]
                 new_metadata.append("; ".join(values))
             return "|".join(new_metadata)
 
