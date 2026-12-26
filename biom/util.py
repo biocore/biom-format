@@ -124,10 +124,7 @@ def unzip(items):
     function to port it to the BIOM Format project (and keep it under BIOM's
     BSD license).
     """
-    if items:
-        return list(map(list, zip(*list(items))))
-    else:
-        return []
+    return list(map(list, zip(*items)))
 
 
 def flatten(items):
