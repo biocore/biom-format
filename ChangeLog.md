@@ -22,6 +22,7 @@ Important:
 Performance improvements:
 
 * Operations which were quadratic no longer are, such as `collapse`, `nonzero_counts`, `subsample`, and `merge` of tables with metadata.
+* Filtering to a set of IDs, `concat`, `norm`, `pa`, `rankdata`, `remove_empty`, `transform` and `transpose` are 3 to 8 times as fast on a large table.
 
 Bug fixes:
 

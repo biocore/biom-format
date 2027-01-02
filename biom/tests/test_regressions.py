@@ -8,6 +8,7 @@
 """Problems with biom-format 2.1.18, and the contracts of its replacement"""
 
 import copy
+import gc
 import json
 import os
 import pickle
@@ -166,6 +167,38 @@ class TableContractTests(TestCase):
                     scipy.sparse.csc_matrix):
             t = Table(cls(mat), ['a', 'b'], ['c', 'd'])
             npt.assert_array_equal(t.matrix_data.toarray(), mat)
+
+    def test_filter_copies_only_what_it_returns(self):
+        t = example_table.copy()
+        for kwargs in ({'ids_to_keep': ['S1']},
+                       {'ids_to_keep': ['S2', 'S3'], 'invert': True},
+                       {'ids_to_keep': lambda v, i, m: i == 'S1'}):
+            obs = t.filter(inplace=False, **kwargs)
+            self.assertEqual(obs.ids().tolist(), ['S1'])
+            self.assertEqual(obs.metadata('S1'), t.metadata('S1'))
+            # the metadata of both axes is independent of the original
+            obs.metadata('O1', 'observation')['taxonomy'].append('x')
+            self.assertEqual(t, example_table)
+            self.assertEqual(t.index('S3', 'sample'), 2)
+
+    def test_metadata_after_filtering_everything(self):
+        for inplace in (False, True):
+            t = example_table.copy().filter([], inplace=inplace)
+            self.assertEqual(t.metadata(), ())
+
+    def test_remove_empty_goes_by_axis(self):
+        # O2 is only empty once S2, whose sum isn't positive, is removed
+        t = Table(np.array([[1, -5], [0, 2]]), ['O1', 'O2'], ['S1', 'S2'])
+        obs = t.remove_empty(inplace=False)
+        self.assertEqual(obs, Table(np.array([[1]]), ['O1'], ['S1']))
+        self.assertEqual(t.shape, (2, 2))
+        self.assertEqual(t.remove_empty(), obs)
+
+    def test_copy_leaves_the_garbage_collector_alone(self):
+        for switch, state in ((gc.disable, False), (gc.enable, True)):
+            switch()
+            example_table.copy()
+            self.assertEqual(gc.isenabled(), state)
 
     def test_collapse_by_mapping(self):
         t = Table(np.array([[1, 2, 4]]), ['o'], ['a', 'b', 'c'])

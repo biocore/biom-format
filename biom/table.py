@@ -171,8 +171,9 @@ Bacteria; Bacteroidetes   1.0 1.0 0.0 1.0
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
+import gc
 import json
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime
 from functools import reduce
 from itertools import compress
@@ -267,7 +268,16 @@ def _copy_metadata(md):
 
     if md is None:
         return None
-    return [_Metadata({k: copy_value(v) for k, v in m.items()}) for m in md]
+    # So many new objects make Python search for garbage several times, which
+    # takes longer than the copy. There isn't any to find.
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        return [_Metadata({k: copy_value(v) for k, v in m.items()})
+                for m in md]
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def _add_tables(tables, observation_ids, sample_ids):
@@ -278,17 +288,11 @@ def _add_tables(tables, observation_ids, sample_ids):
 
     obs_index = index_list(np.asarray(observation_ids).tolist())
     samp_index = index_list(np.asarray(sample_ids).tolist())
-    rows, cols, vals = [], [], []
-    for table in tables:
-        row = positions(table, 'observation', obs_index)[table._coo.row]
-        col = positions(table, 'sample', samp_index)[table._coo.col]
-        keep = (row >= 0) & (col >= 0)
-        rows.append(row[keep])
-        cols.append(col[keep])
-        vals.append(table._coo.val[keep])
-    return Coo.from_triplets(np.concatenate(rows), np.concatenate(cols),
-                             np.concatenate(vals),
-                             (len(obs_index), len(samp_index)))
+    return Coo.combine([(table._coo,
+                         positions(table, 'observation', obs_index),
+                         positions(table, 'sample', samp_index))
+                        for table in tables],
+                       (len(obs_index), len(samp_index)))
 
 
 def _read_hdf5_vectors(matrix, positions, shape, axis_num):
@@ -2083,35 +2087,49 @@ class Table:
         ['O1']
 
         """
-        table = self if inplace else self.copy()
-        ids = table.ids(axis=axis)
+        ids = self.ids(axis=axis)
 
         if isinstance(ids_to_keep, Iterable):
-            index = table._index(axis=axis)
+            index = self._index(axis=axis)
             keep = np.zeros(len(ids), dtype=bool)
             keep[np.array([index[i] for i in ids_to_keep], dtype=int)] = True
         elif callable(ids_to_keep):
             keep = np.array([bool(ids_to_keep(*args))
-                             for args in table.iter(axis=axis)], dtype=bool)
+                             for args in self.iter(axis=axis)], dtype=bool)
         else:
             raise TypeError("ids_to_keep must be an iterable or a function")
 
-        if invert:
-            keep = ~keep
+        table = self if inplace else copy(self)
+        table._keep(~keep if invert else keep, axis)
+        if not inplace:
+            table._unshare()
+        errcheck(table)
+        return table
 
-        md = table.metadata(axis=axis)
-        table._coo = table._coo.take(keep, table._axis_to_num(axis))
-        table._set_ids(ids[keep], axis)
+    def _keep(self, keep, axis):
+        """Drop the vectors for which a boolean array is false, in place"""
+        md = self.metadata(axis=axis)
+        self._coo = self._coo.take(keep, self._axis_to_num(axis))
+        self._set_ids(self.ids(axis=axis)[keep], axis)
         if md is not None:
             md = tuple(compress(md, keep))
             if axis == 'sample':
-                table._sample_metadata = md
+                self._sample_metadata = md
             else:
-                table._observation_metadata = md
+                self._observation_metadata = md
 
-        errcheck(table)
+    def _unshare(self):
+        """Make a shallow copy independent of its original
 
-        return table
+        Doing this after _keep saves copying the metadata of what is dropped.
+        """
+        for name in ('_sample_ids', '_observation_ids'):
+            setattr(self, name, getattr(self, name).copy())
+        for name in ('_sample_metadata', '_observation_metadata'):
+            md = _copy_metadata(getattr(self, name))
+            setattr(self, name, md if md is None else tuple(md))
+        for name in ('_sample_group_metadata', '_observation_group_metadata'):
+            setattr(self, name, deepcopy(getattr(self, name)))
 
     def partition(self, f, axis='sample', remove_empty=False,
                   ignore_none=False):
@@ -2421,14 +2439,7 @@ class Table:
         """The min or max of nonzero values, which is 0 if there are none"""
         if axis == 'whole':
             return ufunc.reduce(self._coo.val) if self.nnz else 0.
-
-        axis_num = self._axis_to_num(axis)
-        indptr, _, data = self._coo.compressed(axis_num)
-        result = zeros(self.shape[axis_num], dtype=self.dtype)
-        has_data = self._coo.counts(axis_num) > 0
-        if has_data.any():
-            result[has_data] = ufunc.reduceat(data, indptr[:-1][has_data])
-        return result
+        return self._coo.reduce(ufunc, self._axis_to_num(axis))
 
     def _group_positions(self, f, axis, ignore_none=False):
         """{f(id, metadata): positions}, in the order they're first seen
@@ -3025,10 +3036,12 @@ class Table:
         if axis not in ['sample', 'observation', 'whole']:
             raise UnknownAxisError(axis)
 
-        table = self if inplace else self.copy()
+        table = self if inplace else copy(self)
         for ax in ['sample', 'observation'] if axis == 'whole' else [axis]:
-            table.filter(table.ids(axis=ax)[table.sum(axis=ax) > 0], axis=ax)
-
+            table._keep(table.sum(axis=ax) > 0, ax)
+        if not inplace:
+            table._unshare()
+        errcheck(table)
         return table
 
     def align_to(self, other, axis='detect'):

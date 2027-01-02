@@ -29,7 +29,7 @@ class Coo:
 
     Axis 0 is the rows (observations), and axis 1 the columns (samples).
     """
-    __slots__ = ('shape', 'row', 'col', 'val', '_compressed')
+    __slots__ = ('shape', 'row', 'col', 'val', '_compressed', '_order')
 
     def __init__(self, shape, row, col, val):
         # Internal: the arguments must already satisfy the invariants above.
@@ -39,6 +39,7 @@ class Coo:
         self.col = _frozen(col)
         self.val = _frozen(val)
         self._compressed = [None, None]  # by axis, see compressed
+        self._order = None  # the positions of the entries by column
 
     def __reduce__(self):
         return Coo, (self.shape, self.row, self.col, self.val)
@@ -62,8 +63,9 @@ class Coo:
         step = np.diff(row)
         if not ((step > 0) | ((step == 0) & (np.diff(col) > 0))).all():
             return cls._aggregate(
-                f"SELECT row, col, {_VAL} AS val FROM entries",
-                {'entries': {'row': row, 'col': col, 'val': val}}, val, shape)
+                f"SELECT row, col, {_VAL} AS val, seq FROM entries",
+                {'entries': {'row': row, 'col': col, 'val': val,
+                             'seq': np.arange(len(row))}}, val, shape)
         return cls(shape, row, col, val)
 
     @classmethod
@@ -84,13 +86,67 @@ class Coo:
 
     @classmethod
     def _aggregate(cls, entries, relations, val, shape):
-        """Sum the (row, col, val) a query selects, per cell"""
+        """Sum the (row, col, val, seq) a query selects, per cell
+
+        val are the values that the sums consist of. seq is the order in which
+        to add up those of a cell: floating point sums depend on it.
+        """
         # sums of integers are exact in any order, so they can run in parallel
         exact = (np.floor(val) == val).all() and np.abs(val).sum() < 2**53
-        res = query(f"""SELECT row, col, sum(val) AS val FROM ({entries})
-                        GROUP BY row, col HAVING sum(val) != 0
-                        ORDER BY row, col""", relations, ordered=not exact)
-        return cls(shape, res['row'], res['col'], res['val'])
+        # with few cells, adding on one thread is faster than sorting entries
+        if exact or shape[0] * shape[1] < len(val):
+            res = query(f"""SELECT row, col, sum(val) AS val FROM ({entries})
+                            GROUP BY row, col HAVING sum(val) != 0
+                            ORDER BY row, col""", relations, ordered=not exact)
+            return cls(shape, res['row'], res['col'], res['val'])
+
+        res = query(f"""SELECT row, col, val FROM ({entries})
+                        ORDER BY row, col, seq""", relations)
+        row, col, val = res['row'], res['col'], np.asarray(res['val'])
+        starts = np.append(True, (np.diff(row) != 0) | (np.diff(col) != 0))
+        if not starts.all():
+            starts = np.flatnonzero(starts)
+            row, col = row[starts], col[starts]
+            val = np.add.reduceat(val, starts)
+        return cls(shape, row, col, val)._without_zeros()
+
+    @classmethod
+    def combine(cls, parts, shape):
+        """Add up matrices, after moving their rows and columns
+
+        Parameters
+        ----------
+        parts : list of (Coo, np.ndarray, np.ndarray)
+            The matrices, and the new position of each of their rows and
+            columns, which is -1 for those to drop
+        shape : tuple of (int, int)
+            The shape of the result
+        """
+        relations, selects = {}, []
+        for i, (coo, *targets) in enumerate(parts):
+            relations[f'entries{i}'] = coo._columns()
+            for name, target in zip(('rows', 'cols'), targets):
+                source = np.flatnonzero(target >= 0)
+                relations[f'{name}{i}'] = {
+                    'source': source.astype(np.int32),
+                    'target': target[source].astype(np.int32)}
+            selects.append(f"""
+                SELECT r.target AS row, c.target AS col, {_VAL} AS val,
+                       {i} AS seq
+                FROM entries{i} JOIN rows{i} r ON row = r.source
+                                JOIN cols{i} c ON col = c.source""")
+        entries = ' UNION ALL BY NAME '.join(selects)
+
+        for axis in (1, 2):
+            targets = np.concatenate([part[axis] for part in parts])
+            targets = targets[targets >= 0]
+            if len(np.unique(targets)) == len(targets):
+                # no two entries end up in the same cell
+                res = query(f"""SELECT row, col, val FROM ({entries})
+                                ORDER BY row, col""", relations)
+                return cls(shape, res['row'], res['col'], res['val'])
+        return cls._aggregate(entries, relations,
+                              np.concatenate([p[0].val for p in parts]), shape)
 
     def _without_zeros(self):
         keep = self.val != 0
@@ -117,9 +173,20 @@ class Coo:
         return Coo(self.shape, self.row, self.col, val)._without_zeros()
 
     def sum(self, axis):
+        if axis == 0:
+            return self.reduce(np.add, 0)
         # bincount returns integers if there is nothing to add
         return np.bincount(self.index(axis), self.val,
                            self.shape[axis]).astype(np.float64)
+
+    def reduce(self, ufunc, axis):
+        """Apply ufunc to the entries of each position, or 0 without any"""
+        indptr, _, data = self.compressed(axis)
+        res = np.zeros(self.shape[axis])
+        some = indptr[1:] > indptr[:-1]
+        if some.any():
+            res[some] = ufunc.reduceat(data, indptr[:-1][some])
+        return res
 
     def counts(self, axis):
         """The number of nonzero entries per position on an axis"""
@@ -127,6 +194,11 @@ class Coo:
 
     def take(self, keep, axis):
         """Keep the positions of an axis where a boolean array is true"""
+        if self.nnz > 500_000 and np.count_nonzero(keep) < .9 * len(keep):
+            # DuckDB is up to 5x faster here, and otherwise slower than numpy
+            source = np.flatnonzero(keep)
+            return self.regroup(axis, source, np.arange(len(source)),
+                                len(source))
         entries = keep[self.index(axis)]
         renumber = np.cumsum(keep, dtype=np.int32) - np.int32(1)
         row, col = self.row[entries], self.col[entries]
@@ -162,7 +234,8 @@ class Coo:
         moved, other = ('col', 'row') if axis else ('row', 'col')
         shape = list(self.shape)
         shape[axis] = n_target
-        entries = f"""SELECT {other}, target AS {moved}, {summand} AS val
+        entries = f"""SELECT {other}, target AS {moved}, {summand} AS val,
+                             source AS seq
                       FROM entries JOIN moves ON {moved} = source"""
         relations = {'entries': self._columns(), 'moves': moves}
         if len(np.unique(moves['target'])) < len(moves['target']):
@@ -215,22 +288,40 @@ class Coo:
 
         The methods are those of scipy.stats.rankdata.
         """
-        by = f"PARTITION BY {'col' if axis else 'row'}"
-        first = f"rank() OVER ({by} ORDER BY val)"
-        last = f"({first} + count(*) OVER ({by}, val) - 1)"
-        dense = f"dense_rank() OVER ({by} ORDER BY val)"
+        first, last = "rank() OVER vector", "count(*) OVER vector"
         ranks = {'average': f"({first} + {last}) / 2", 'min': first,
-                 'max': last, 'dense': dense,
-                 'ordinal': f"row_number() OVER ({by} ORDER BY val, row, col)"}
+                 'max': last, 'dense': "dense_rank() OVER vector",
+                 'ordinal': "row_number() OVER vector"}
         if method not in ranks:
             raise ValueError(f"Unknown method {method!r}")
+        index = self.index(axis)
+        ties = ', seq' if method == 'ordinal' else ''
+        res = query(f"""SELECT seq, {ranks[method]} AS rank FROM entries
+                        WINDOW vector AS (PARTITION BY idx
+                                          ORDER BY val{ties})""",
+                    {'entries': {'idx': index, 'val': self.val,
+                                 'seq': self._positions()}})
+        val = np.empty(self.nnz)
+        val[res['seq']] = res['rank']
         # as in scipy, a NaN makes every rank of its vector NaN
-        res = query(f"""SELECT CASE WHEN bool_or(isnan(val)) OVER ({by})
-                                    THEN 'nan'::DOUBLE ELSE {ranks[method]}
-                               END AS val
-                        FROM (SELECT row, col, {_VAL} AS val FROM entries)
-                        ORDER BY row, col""", {'entries': self._columns()})
-        return self.with_values(np.ma.filled(res['val'], np.nan))
+        missing = np.isnan(self.val)
+        if missing.any():
+            val[np.isin(index, index[missing])] = np.nan
+        return self.with_values(val)
+
+    def _positions(self):
+        """The position of each entry, to restore the order after a query"""
+        return np.arange(self.nnz, dtype=np.int32 if self.nnz < 2**31
+                         else np.int64)
+
+    def _by_column(self):
+        """The positions of the entries when sorted by column and then row"""
+        if self._order is None:
+            self._order = _frozen(query(
+                "SELECT seq FROM entries ORDER BY col, seq",
+                {'entries': {'col': self.col, 'seq': self._positions()}}
+            )['seq'])
+        return self._order
 
     def compressed(self, axis):
         """(indptr, indices, data), as CSR for axis 0 or CSC for axis 1"""
@@ -238,10 +329,9 @@ class Coo:
             if axis == 0:
                 indices, data = self.col, self.val
             else:
-                res = query(f"""SELECT row, {_VAL} AS val FROM entries
-                                ORDER BY col, row""",
-                            {'entries': self._columns()})
-                indices, data = _frozen(res['row']), _frozen(res['val'])
+                order = self._by_column()
+                indices = _frozen(self.row[order])
+                data = _frozen(self.val[order])
             indptr = np.zeros(self.shape[axis] + 1, dtype=np.int64)
             np.cumsum(self.counts(axis), out=indptr[1:])
             self._compressed[axis] = (_frozen(indptr), indices, data)
@@ -249,9 +339,11 @@ class Coo:
 
     def with_compressed_values(self, axis, data):
         """As with_values, for values in the order of compressed(axis)"""
-        if axis == 0:
-            return self.with_values(data)
-        return self.transpose().with_values(data).transpose()
+        if axis == 1:
+            by_row = np.empty(self.nnz)
+            by_row[self._by_column()] = data
+            data = by_row
+        return self.with_values(data)
 
     def transpose(self):
         indptr, indices, data = self.compressed(1)

@@ -67,7 +67,7 @@ def connect(ordered=False):
                      os.environ.get('BIOM_MAX_MEMORY')).cursor()
 
 
-def query(sql, relations, params=None, ordered=False):
+def query(sql, relations, ordered=False):
     """Run sql over numpy arrays
 
     Parameters
@@ -76,8 +76,6 @@ def query(sql, relations, params=None, ordered=False):
         The query
     relations : dict of {str: dict of {str: np.ndarray}}
         The relations the query can name, and their columns
-    params : list, optional
-        Values for the query's placeholders
     ordered : bool, optional
         See `connect`
 
@@ -89,4 +87,5 @@ def query(sql, relations, params=None, ordered=False):
     with connect(ordered) as con:
         for name, columns in relations.items():
             con.register(name, columns)
-        return con.execute(sql, params).fetchnumpy()
+        # unlike execute, this writes the result to numpy in parallel
+        return con.sql(sql).fetchnumpy()

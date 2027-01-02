@@ -157,6 +157,65 @@ class CooTests(TestCase):
         self.assertCoo(coo, [[1], [2]])
         val[1] = 98  # the caller's array is still writable
 
+    def test_sums_of_fractions_are_reproducible(self):
+        # adding these in another order changes the last digits
+        rng = np.random.default_rng(0)
+        row, col = rng.integers(0, 400, (2, 200_000))
+        val = rng.random(200_000) * 10.0 ** rng.integers(-8, 8, 200_000)
+        for n in (400, 2000):  # with fewer and with more cells than entries
+            obs = {Coo.from_triplets(row, col, val, (n, n)).val.tobytes()
+                   for _ in range(5)}
+            self.assertEqual(len(obs), 1)
+            npt.assert_allclose(np.frombuffer(obs.pop()).sum(), val.sum())
+
+    def test_sums_which_are_zero_are_dropped(self):
+        for n in (1, 9):  # with fewer and with more cells than entries
+            obs = Coo.from_triplets([0, 0, 0], [0, 0, 0], [.5, .25, -.75],
+                                    (n, n))
+            self.assertCoo(obs, np.zeros((n, n)))
+
+    def test_take_from_large_matrix(self):
+        # which is done by DuckDB instead of numpy
+        rng = np.random.default_rng(0)
+        dense = rng.integers(0, 9, (900, 800)).astype(float)
+        dense[5, 7] = np.nan
+        coo = Coo.from_dense(dense)
+        self.assertGreater(coo.nnz, 500_000)
+        for share in (0, .5, .95, 1):
+            rows, cols = (rng.random(n) < share for n in dense.shape)
+            self.assertCoo(coo.take(rows, 0), dense[rows])
+            self.assertCoo(coo.take(cols, 1), dense[:, cols])
+
+    def test_combine(self):
+        # 1 0 2    0 3 4 0
+        # 0 0 0 -> 0 0 0 0
+        # 3 4 0    0 2 1 0
+        moved = [np.array([2, 1, 0]), np.array([2, 1, -1])]
+        exp = np.array([[0, 4, 3, 0], [0, 0, 0, 0], [0, 0, 1, 0]])
+        same = [np.arange(3), np.arange(3)]
+        self.assertCoo(Coo.combine([(self.coo, *moved)], (3, 4)), exp)
+        for scale in (1, .1):
+            coo = self.coo.with_values(self.coo.val * scale)
+            obs = Coo.combine([(coo, *moved), (coo, *same)], (3, 4))
+            exp_sum = exp + np.pad(self.dense, ((0, 0), (0, 1)))
+            npt.assert_allclose(obs.toarray(), exp_sum * scale)
+            # nothing to add up, as the tables share no columns
+            apart = [np.arange(3), np.arange(3) + 3]
+            obs = Coo.combine([(coo, *same), (coo, *apart)], (3, 6))
+            self.assertCoo(obs, np.hstack([self.dense * scale] * 2))
+
+    def test_compressed_values_after_transpose(self):
+        # the order by column is kept, but it is not that of the transpose
+        self.coo.compressed(1)
+        for coo, dense in ((self.coo, self.dense),
+                           (self.coo.transpose(), self.dense.T)):
+            for axis in (0, 1):
+                data = coo.compressed(axis)[2]
+                self.assertCoo(coo.with_compressed_values(axis, data * 2),
+                               dense * 2)
+                self.assertCoo(coo.with_compressed_values(axis, data - 1),
+                               np.where(dense, dense - 1, 0))
+
     def test_empty(self):
         for shape in ((0, 0), (0, 3), (3, 0), (2, 2)):
             coo = Coo.from_dense(np.zeros(shape))
