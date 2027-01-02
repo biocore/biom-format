@@ -75,8 +75,9 @@ def have_h5py():
 
 def is_h5py_group(obj):
     """Whether obj is an h5py.Group or h5py.File, without importing h5py"""
-    h5py = sys.modules.get('h5py')
-    return h5py is not None and isinstance(obj, h5py.Group)
+    # which lacks Group while another thread imports it
+    group = getattr(sys.modules.get('h5py'), 'Group', None)
+    return group is not None and isinstance(obj, group)
 
 
 def warn_deprecated_format(name):

@@ -6,36 +6,34 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-
 import json
 
-import click
 
 from biom import Table
-from biom.cli import cli
-from biom.cli.util import write_biom_table
+from biom.cli.util import (command, input_file, option, output_file,
+                           write_biom_table)
 from biom.parse import parse_biom_table
 from biom.util import biom_open
 
 
-@cli.command(name='subset-table')
-@click.option('-i', '--input-hdf5-fp', default=None,
-              type=click.Path(exists=True, dir_okay=False),
-              help='the input hdf5 BIOM table filepath to subset')
-@click.option('-j', '--input-json-fp', default=None,
-              type=click.Path(exists=True, dir_okay=False),
-              help='the input json BIOM table filepath to subset')
-@click.option('-a', '--axis', required=True,
-              type=click.Choice(['sample', 'observation']),
-              help='the axis to subset over, either sample or observation')
-@click.option('-s', '--ids', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='a file containing a single column of IDs to retain '
-                   '(either sample IDs or observation IDs, depending on the '
-                   'axis)')
-@click.option('-o', '--output-fp', required=True,
-              type=click.Path(writable=True, dir_okay=False),
-              help='the output BIOM table filepath')
+@command('subset-table')
+@option('-i', '--input-hdf5-fp', default=None,
+        type=input_file,
+        help='the input hdf5 BIOM table filepath to subset')
+@option('-j', '--input-json-fp', default=None,
+        type=input_file,
+        help='the input json BIOM table filepath to subset')
+@option('-a', '--axis', required=True,
+        choices=['sample', 'observation'],
+        help='the axis to subset over, either sample or observation')
+@option('-s', '--ids', required=True,
+        type=input_file,
+        help='a file containing a single column of IDs to retain '
+             '(either sample IDs or observation IDs, depending on the '
+             'axis)')
+@option('-o', '--output-fp', required=True,
+        type=output_file,
+        help='the output BIOM table filepath')
 def subset_table(input_hdf5_fp, input_json_fp, axis, ids, output_fp):
     """Subset a BIOM table.
 

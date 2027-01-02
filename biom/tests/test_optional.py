@@ -16,6 +16,7 @@ import sys
 import warnings
 from datetime import datetime
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from unittest import TestCase, main, mock, skipIf
 
 import duckdb
@@ -23,7 +24,7 @@ import numpy as np
 import numpy.testing as npt
 
 from biom import Table, _miint, example_table, load_table, save_table
-from biom.util import biom_open
+from biom.util import biom_open, is_h5py_group
 
 OPTIONAL = ('h5py', 'scipy', 'pandas', 'anndata')
 
@@ -84,6 +85,11 @@ class WithoutOptionalTests(TestCase):
             with self.assertRaisesRegex(ImportError,
                                         rf'biom-format\[{extra}\]'):
                 f()
+
+    def test_h5py_is_being_imported(self):
+        # by another thread, so that h5py doesn't have its contents yet
+        sys.modules['h5py'] = ModuleType('h5py')
+        self.assertFalse(is_h5py_group(self.path))
 
     def test_metadata_needs_h5py(self):
         # dropping the metadata silently would lose data

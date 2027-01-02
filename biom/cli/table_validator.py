@@ -13,20 +13,19 @@ from datetime import datetime
 from operator import and_
 from functools import reduce
 
-import click
 import numpy as np
 
-from biom.cli import cli
+from biom.cli.util import command, input_file, option
 from biom.util import biom_open, is_h5py_group, is_hdf5_file
 
 
-@cli.command(name='validate-table')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input filepath to validate against the BIOM format'
-                   ' specification')
-@click.option('-f', '--format-version', default=None,
-              help='The specific format version to validate against')
+@command('validate-table')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input filepath to validate against the BIOM format'
+             ' specification')
+@option('-f', '--format-version', default=None,
+        help='The specific format version to validate against')
 def validate_table(input_fp, format_version):
     """Validate a BIOM-formatted file.
 
@@ -43,13 +42,13 @@ def validate_table(input_fp, format_version):
 
     """
     valid, report = _validate_table(input_fp, format_version)
-    click.echo("\n".join(report))
+    print("\n".join(report))
     if valid:
         # apparently silence is too quiet to be golden.
-        click.echo("The input file is a valid BIOM-formatted file.")
+        print("The input file is a valid BIOM-formatted file.")
         sys.exit(0)
     else:
-        click.echo("The input file is not a valid BIOM-formatted file.")
+        print("The input file is not a valid BIOM-formatted file.")
         sys.exit(1)
 
 

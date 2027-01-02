@@ -6,16 +6,13 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-
 import sys
 from importlib.metadata import PackageNotFoundError, version
 
-import click
-
-from biom.cli import cli
+from biom.cli.util import command
 
 
-@cli.command(name='show-install-info')
+@command('show-install-info')
 def show_install_info():
     """Provide information about the biom-format installation.
 
@@ -30,7 +27,7 @@ def show_install_info():
     $ biom show-install-info
 
     """
-    click.echo(_show_install_info())
+    print(_show_install_info())
 
 
 def _show_install_info():
@@ -67,8 +64,7 @@ def _get_dependency_version_info():
         except PackageNotFoundError:
             return missing
 
-    return (("click version", get_version('click')),
-            ("DuckDB version", get_version('duckdb')),
+    return (("DuckDB version", get_version('duckdb')),
             ("NumPy version", get_version('numpy')),
             ("SciPy version", get_version('scipy')),
             ("pandas version", get_version('pandas')),

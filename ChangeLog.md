@@ -9,7 +9,7 @@ The matrix of a `Table` is now a set of coordinates in numpy, which [DuckDB](htt
 Important:
 
 * Python 3.9 and 3.10 are no longer supported.
-* DuckDB 2.0 or later is a new dependency. h5py, scipy, pandas and anndata are now optional; `pip install "biom-format[all]"` installs all of them. What needs a missing one raises an `ImportError` which says how to install it.
+* DuckDB 2.0 or later is a new dependency, and click is no longer one: the `biom` command uses argparse. Its commands and options are the same, but the help looks different. h5py, scipy, pandas and anndata are now optional; `pip install "biom-format[all]"` installs all of them. What needs a missing one raises an `ImportError` which says how to install it.
 * Without h5py, BIOM 2.1 files are read and written with the [miint](https://github.com/the-miint/duckdb-miint) extension for DuckDB. It handles IDs and counts only. Saving a table it can't represent in full raises an error, and loading warns about what may be missing.
 * The environment variables `BIOM_THREADS` and `BIOM_MAX_MEMORY` limit what DuckDB uses in each process.
 * Support for the BIOM 1.0 (JSON) and tab-delimited formats is deprecated, and causes a `DeprecationWarning`.

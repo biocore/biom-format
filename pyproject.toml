@@ -45,7 +45,6 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
 ]
 dependencies = [
-    "click >= 8.0",
     "duckdb >= 2.0.0",
     "numpy >= 1.23.2",
 ]

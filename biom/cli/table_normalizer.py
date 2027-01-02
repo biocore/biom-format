@@ -8,30 +8,25 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # ----------------------------------------------------------------------------
 
-
-import click
-
 from biom import load_table
-from biom.cli import cli
-from biom.cli.util import write_biom_table
+from biom.cli.util import (command, input_file, option, output_file,
+                           write_biom_table)
 
 
-@cli.command(name='normalize-table')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input BIOM table')
-@click.option('-o', '--output-fp', default=None,
-              type=click.Path(writable=True),
-              help='An output file-path')
-@click.option('-r', '--relative-abund', default=False, is_flag=True,
-              help='convert table to relative abundance',
-              required=False)
-@click.option('-p', '--presence-absence', default=False, is_flag=True,
-              help='convert table to presence/absence',
-              required=False)
-@click.option('-a', '--axis', default='sample',
-              type=click.Choice(['sample', 'observation']),
-              help='The axis to normalize over')
+@command('normalize-table')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input BIOM table')
+@option('-o', '--output-fp', default=None,
+        type=output_file,
+        help='An output file-path')
+@option('-r', '--relative-abund', action='store_true',
+        help='convert table to relative abundance')
+@option('-p', '--presence-absence', action='store_true',
+        help='convert table to presence/absence')
+@option('-a', '--axis', default='sample',
+        choices=['sample', 'observation'],
+        help='The axis to normalize over')
 def normalize_table(input_fp, output_fp, relative_abund, presence_absence,
                     axis):
     """Normalize a BIOM table.

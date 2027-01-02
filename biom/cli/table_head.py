@@ -6,26 +6,21 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # ----------------------------------------------------------------------------
 
-
-import click
-
 from biom import load_table
-from biom.cli import cli
+from biom.cli.util import command, input_file, option, output_file
 
 
-@cli.command()
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input BIOM table')
-@click.option('-o', '--output-fp', default=None,
-              type=click.Path(writable=True),
-              help='An output file-path', required=False)
-@click.option('-n', '--n-obs', default=5, type=int,
-              help="The number of observations to show",
-              required=False)
-@click.option('-m', '--n-samp', default=5, type=int,
-              help="The number of samples to show",
-              required=False)
+@command('head')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input BIOM table')
+@option('-o', '--output-fp', default=None,
+        type=output_file,
+        help='An output file-path')
+@option('-n', '--n-obs', default=5, type=int,
+        help="The number of observations to show")
+@option('-m', '--n-samp', default=5, type=int,
+        help="The number of samples to show")
 def head(input_fp, output_fp, n_obs, n_samp):
     """Dump the first bit of a table.
 
@@ -49,7 +44,7 @@ def head(input_fp, output_fp, n_obs, n_samp):
     table = load_table(input_fp).head(n=n_obs, m=n_samp)
 
     if output_fp is None:
-        click.echo(str(table))
+        print(str(table))
     else:
         with open(output_fp, 'w') as fp:
             fp.write(str(table))

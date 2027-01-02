@@ -6,62 +6,59 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-
-import click
-
 from biom import load_table
-from biom.cli import cli
-from biom.cli.util import write_biom_table
+from biom.cli.util import (command, input_file, option, output_file,
+                           write_biom_table)
 from biom.parse import MetadataMap
 
 
-@cli.command(name='add-metadata')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input BIOM table')
-@click.option('-o', '--output-fp', required=True,
-              type=click.Path(exists=False, dir_okay=False),
-              help='The output BIOM table')
-@click.option('-m', '--sample-metadata-fp', required=False,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The sample metadata mapping file (will add sample '
-                   'metadata to the input BIOM table, if provided).')
-@click.option('--observation-metadata-fp', required=False,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The observation metadata mapping file (will add '
-                   'observation metadata to the input BIOM table, if '
-                   'provided).')
-@click.option('--sc-separated', required=False, type=click.STRING,
-              help='Comma-separated list of the metadata fields to split '
-                   'on semicolons. This is useful for hierarchical data such '
-                   'as taxonomy or functional categories.')
-@click.option('--sc-pipe-separated', required=False, type=click.STRING,
-              help='Comma-separated list of the metadata fields to split '
-                   'on semicolons and pipes ("|"). This is useful for '
-                   'hierarchical data such as functional categories with '
-                   'one-to-many mappings (e.g. x;y;z|x;y;w)).')
-@click.option('--int-fields', required=False, type=click.STRING,
-              help='Comma-separated list of the metadata fields to cast '
-                   'to integers. This is useful for integer data such as '
-                   '"DaysSinceStart".')
-@click.option('--float-fields', required=False, type=click.STRING,
-              help='Comma-separated list of the metadata fields to cast '
-                   'to floating point numbers. This is useful for real number '
-                   'data such as "pH".')
-@click.option('--sample-header', required=False, type=click.STRING,
-              help='Comma-separated list of the sample metadata field '
-                   'names. This is useful if a header line is not provided '
-                   'with the metadata, if you want to rename the fields, or '
-                   'if you want to include only the first n fields where n is '
-                   'the number of entries provided here.')
-@click.option('--observation-header', required=False, type=click.STRING,
-              help='Comma-separated list of the observation metadata '
-                   'field names. This is useful if a header line is not '
-                   'provided with the metadata, if you want to rename the '
-                   'fields, or if you want to include only the first n fields '
-                   'where n is the number of entries provided here.')
-@click.option('--output-as-json', default=False, is_flag=True,
-              help='Write the output file in JSON format.')
+@command('add-metadata')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input BIOM table')
+@option('-o', '--output-fp', required=True,
+        type=output_file,
+        help='The output BIOM table')
+@option('-m', '--sample-metadata-fp',
+        type=input_file,
+        help='The sample metadata mapping file (will add sample '
+             'metadata to the input BIOM table, if provided).')
+@option('--observation-metadata-fp',
+        type=input_file,
+        help='The observation metadata mapping file (will add '
+             'observation metadata to the input BIOM table, if '
+             'provided).')
+@option('--sc-separated',
+        help='Comma-separated list of the metadata fields to split '
+             'on semicolons. This is useful for hierarchical data such '
+             'as taxonomy or functional categories.')
+@option('--sc-pipe-separated',
+        help='Comma-separated list of the metadata fields to split '
+             'on semicolons and pipes ("|"). This is useful for '
+             'hierarchical data such as functional categories with '
+             'one-to-many mappings (e.g. x;y;z|x;y;w)).')
+@option('--int-fields',
+        help='Comma-separated list of the metadata fields to cast '
+             'to integers. This is useful for integer data such as '
+             '"DaysSinceStart".')
+@option('--float-fields',
+        help='Comma-separated list of the metadata fields to cast '
+             'to floating point numbers. This is useful for real number '
+             'data such as "pH".')
+@option('--sample-header',
+        help='Comma-separated list of the sample metadata field '
+             'names. This is useful if a header line is not provided '
+             'with the metadata, if you want to rename the fields, or '
+             'if you want to include only the first n fields where n is '
+             'the number of entries provided here.')
+@option('--observation-header',
+        help='Comma-separated list of the observation metadata '
+             'field names. This is useful if a header line is not '
+             'provided with the metadata, if you want to rename the '
+             'fields, or if you want to include only the first n fields '
+             'where n is the number of entries provided here.')
+@option('--output-as-json', action='store_true',
+        help='Write the output file in JSON format.')
 def add_metadata(input_fp, output_fp, sample_metadata_fp,
                  observation_metadata_fp, sc_separated, sc_pipe_separated,
                  int_fields, float_fields, sample_header, observation_header,
