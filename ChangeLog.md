@@ -14,6 +14,7 @@ Important:
 * The environment variables `BIOM_THREADS` and `BIOM_MAX_MEMORY` limit what DuckDB uses in each process.
 * Support for the BIOM 1.0 (JSON) and tab-delimited formats is deprecated, and causes a `DeprecationWarning`.
 * The metadata dictionaries from `Table.metadata` are read-only. Changing one used to change the table. Use `Table.add_metadata` and `Table.del_metadata`, or a `.copy()`.
+* Methods which return a new `Table`, such as `filter(..., inplace=False)` and `norm(inplace=False)`, share the metadata with the original rather than copy it. Editing a list within the metadata, such as a taxonomy, changes both tables. `Table.copy` and `Table.transpose` still copy it.
 * `Table.matrix_data` is a snapshot in CSR format. Editing its values used to change the table, and now raises an error; edit a `.copy()` and make a `Table` of that. Its format no longer depends on which methods were called before.
 * `biom subset-table` of a JSON table writes the current date and version of biom-format, as it does for HDF5, rather than those of its input.
 * `biom/tests/bench_tables` and the copy of numpydoc in `doc/sphinxext` are no longer in the repository.
@@ -22,7 +23,7 @@ Important:
 Performance improvements:
 
 * Operations which were quadratic no longer are, such as `collapse`, `nonzero_counts`, `subsample`, and `merge` of tables with metadata.
-* Filtering to a set of IDs, `concat`, `norm`, `pa`, `rankdata`, `remove_empty`, `transform` and `transpose` are 3 to 8 times as fast on a large table.
+* Filtering to a set of IDs, `concat`, `norm`, `pa`, `rankdata`, `remove_empty`, `transform` and `transpose` are at least 4 times as fast on a large table.
 
 Bug fixes:
 

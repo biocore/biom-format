@@ -168,7 +168,7 @@ class TableContractTests(TestCase):
             t = Table(cls(mat), ['a', 'b'], ['c', 'd'])
             npt.assert_array_equal(t.matrix_data.toarray(), mat)
 
-    def test_filter_copies_only_what_it_returns(self):
+    def test_filter_leaves_the_original(self):
         t = example_table.copy()
         for kwargs in ({'ids_to_keep': ['S1']},
                        {'ids_to_keep': ['S2', 'S3'], 'invert': True},
@@ -176,10 +176,39 @@ class TableContractTests(TestCase):
             obs = t.filter(inplace=False, **kwargs)
             self.assertEqual(obs.ids().tolist(), ['S1'])
             self.assertEqual(obs.metadata('S1'), t.metadata('S1'))
-            # the metadata of both axes is independent of the original
-            obs.metadata('O1', 'observation')['taxonomy'].append('x')
             self.assertEqual(t, example_table)
             self.assertEqual(t.index('S3', 'sample'), 2)
+
+    def test_metadata_is_shared_except_by_copies(self):
+        # copying it takes longer than the operations themselves
+        t = example_table.copy()
+        md = t.metadata('O1', 'observation')
+        for obs in (t.filter(['S1'], inplace=False),
+                    t.remove_empty(inplace=False), t.norm(inplace=False),
+                    t.pa(inplace=False), t.rankdata(inplace=False),
+                    t.transform(lambda v, i, m: v, inplace=False),
+                    t.update_ids({'S1': 'X'}, strict=False, inplace=False),
+                    t.subsample(1, seed=0)):
+            if obs.exists('O1', 'observation'):
+                self.assertIs(obs.metadata('O1', 'observation'), md)
+            # what changes a table in place still changes only that table
+            obs.add_metadata({'O1': {'x': 1}, 'O2': {'x': 1}}, 'observation')
+            obs.add_group_metadata({'tree': ('newick', '(a);')})
+            obs.del_metadata()
+            obs.ids()[0] = 'Z'
+            self.assertEqual(t, example_table)
+            self.assertIsNone(t.group_metadata())
+        for obs, axis in ((t.copy(), 'observation'),
+                          (t.transpose(), 'sample')):
+            obs.metadata('O1', axis)['taxonomy'].append('x')
+            self.assertEqual(t, example_table)
+
+    def test_group_metadata_is_not_shared(self):
+        t = Table(np.array([[1, 2]]), ['a'], ['b', 'c'],
+                  sample_group_metadata={'tree': ('newick', '(b,c);')})
+        for obs in (t.filter(['b'], inplace=False), t.norm(inplace=False)):
+            obs.add_group_metadata({'graph': ('edges', 'b-c')})
+            self.assertEqual(list(t.group_metadata()), ['tree'])
 
     def test_metadata_after_filtering_everything(self):
         for inplace in (False, True):

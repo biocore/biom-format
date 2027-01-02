@@ -1329,7 +1329,7 @@ class Table:
         if inplace and len(updated_ids) != len(set(updated_ids.tolist())):
             raise TableException("Duplicate IDs observed")
 
-        result = self if inplace else self.copy()
+        result = self if inplace else copy(self)._unshare()
         result._set_ids(updated_ids, axis)
 
         # check for errors (specifically, we want to ensure that duplicate
@@ -1683,7 +1683,11 @@ class Table:
         return self._get_row(position)
 
     def copy(self):
-        """Returns a copy of the table"""
+        """Returns a copy of the table
+
+        Unlike other methods which return a new table, this also copies the
+        metadata, so that editing a list in it does not affect the original.
+        """
         return self.__class__(self._coo,
                               self.ids(axis='observation').copy(),
                               self.ids().copy(),
@@ -2119,17 +2123,16 @@ class Table:
                 self._observation_metadata = md
 
     def _unshare(self):
-        """Make a shallow copy independent of its original
+        """Let a shallow copy change without changing its original
 
-        Doing this after _keep saves copying the metadata of what is dropped.
+        Both keep using the same metadata, which takes long to copy, as it is
+        replaced and not edited. Only group metadata is edited in place.
         """
         for name in ('_sample_ids', '_observation_ids'):
             setattr(self, name, getattr(self, name).copy())
-        for name in ('_sample_metadata', '_observation_metadata'):
-            md = _copy_metadata(getattr(self, name))
-            setattr(self, name, md if md is None else tuple(md))
         for name in ('_sample_group_metadata', '_observation_group_metadata'):
             setattr(self, name, deepcopy(getattr(self, name)))
+        return self
 
     def partition(self, f, axis='sample', remove_empty=False,
                   ignore_none=False):
@@ -2695,7 +2698,7 @@ class Table:
         if with_replacement and by_id:
             raise ValueError("by_id and with_replacement cannot both be True")
 
-        table = self.copy()
+        table = copy(self)._unshare()
 
         rng = np.random.default_rng(seed)
 
@@ -2744,7 +2747,7 @@ class Table:
         >>> print(table.data('O2', 'observation'))
         [ 1.  1.  1.]
         """
-        table = self if inplace else self.copy()
+        table = self if inplace else copy(self)._unshare()
         table._coo = table._coo.with_values(np.ones(table.nnz))
         return table
 
@@ -2836,7 +2839,7 @@ class Table:
         O2  0.5 1.5 21.0
 
         """
-        table = self if inplace else self.copy()
+        table = self if inplace else copy(self)._unshare()
         axis_num = table._axis_to_num(axis)
 
         indptr, _, data = table._coo.compressed(axis_num)
@@ -2898,7 +2901,7 @@ class Table:
         o4	1.0	4.0	1.0
 
         """
-        table = self if inplace else self.copy()
+        table = self if inplace else copy(self)._unshare()
         table._coo = table._coo.rank(table._axis_to_num(axis), method)
         return table
 
@@ -2969,7 +2972,7 @@ class Table:
         O1  1.0 0.0
         O2  0.857142857143  0.142857142857
         """
-        table = self if inplace else self.copy()
+        table = self if inplace else copy(self)._unshare()
         axis_num = table._axis_to_num(axis)
         coo = table._coo
         totals = coo.sum(axis_num)[coo.index(axis_num)]
