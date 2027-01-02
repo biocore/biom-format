@@ -51,7 +51,7 @@ either in TSV, HDF5, JSON, gzip'd JSON or gzip'd TSV and parse accordingly:
 from .table import Table
 from .parse import parse_biom_table as parse_table, load_table, save_table
 from .util import __format_version__, __version__
-from ._subsample import subsample
+from ._sampling import subsample
 
 __author__ = "Daniel McDonald"
 __copyright__ = "Copyright 2011-2020, The BIOM Format Development Team"

@@ -6,29 +6,25 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # ----------------------------------------------------------------------------
 
-
-import click
-
-from biom.cli import cli
-from biom.cli.util import write_biom_table
+from biom.cli.util import (command, input_file, option, output_file,
+                           write_biom_table)
 from biom.parse import parse_uc
 from biom.exception import TableException
 
 
-@cli.command('from-uc')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input uc filepath.')
-@click.option('-o', '--output-fp', required=True,
-              type=click.Path(writable=True),
-              help='The output BIOM filepath')
-@click.option('--rep-set-fp', type=click.Path(exists=True, dir_okay=False),
-              help="Fasta file containing representative sequences with "
-                   "where sequences are labeled with OTU identifiers, and "
-                   "description fields contain original sequence identifiers. "
-                   "This output is created, for example, by vsearch with the "
-                   "--relabel_sha1 --relabel_keep options.",
-              required=False)
+@command('from-uc')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input uc filepath.')
+@option('-o', '--output-fp', required=True,
+        type=output_file,
+        help='The output BIOM filepath')
+@option('--rep-set-fp', type=input_file,
+        help="Fasta file containing representative sequences with "
+             "where sequences are labeled with OTU identifiers, and "
+             "description fields contain original sequence identifiers. "
+             "This output is created, for example, by vsearch with the "
+             "--relabel_sha1 --relabel_keep options.")
 def from_uc(input_fp, output_fp, rep_set_fp):
     """Create a BIOM table from a vsearch/uclust/usearch BIOM file.
 

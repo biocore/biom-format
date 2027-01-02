@@ -1,5 +1,3 @@
-# heavily adapted from scikit-bio's CI
-# https://github.com/biocore/scikit-bio/blob/31123c6471dc62f45a55bfdff59c61a4850be367/.github/workflows/ci.yml#L1
 name: biom-format CI
 
 on:
@@ -7,105 +5,112 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  schedule:
+    - cron: '17 6 * * 1'  # new releases of dependencies can break biom too
+  workflow_dispatch:
 
-env:
-  latest_python: "3.14"
-  supported_pythons: '["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]'
-  miniforge_version: "23.11.0-0"
-  miniforge_variant: "Mambaforge"
+permissions:
+  contents: read
+
+concurrency:
+  # a new push to a pull request replaces the run of the previous one
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  conf:
-    # This job is needed to route the global environment variables into
-    # a context that's available for matrix (and name, but that's unimportant)
-    name: Prepare Test Plan
-    runs-on: "ubuntu-latest"
-    outputs:
-      latest_python: ${{ steps.set-vars.outputs.latest_python }}
-      supported_pythons: ${{ steps.set-vars.outputs.supported_pythons }}
-    steps:
-      - name: Report Plan
-        id: set-vars
-        run: |
-          echo "latest_python=$latest_python" >> $GITHUB_OUTPUT
-          echo "supported_pythons=$supported_pythons" >> $GITHUB_OUTPUT
   lint:
-    name: Lint code (${{ needs.conf.outputs.latest_python }}, ubuntu-latest)
-    needs: conf
-    runs-on: "ubuntu-latest"
+    name: Lint
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: conda-incubator/setup-miniconda@v3
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          auto-update-conda: true
-          python-version: ${{ env.latest_python }}
-          miniforge-version: ${{ env.miniforge_version }}
-          miniforge-variant: ${{ env.miniforge_variant }}
-          environment-file: ci/conda_host_env.yml
-      - name: Install dependencies
-        shell: bash -l {0}
-        run: |
-          pip install -r ci/requirements.lint.txt
-          conda list
-      - name: Run linter
-        shell: bash -l {0}
-        run: make lint
+          python-version: '3.14'
+      - run: pip install -r ci/requirements.lint.txt
+      - run: make lint
 
   doc:
-    name: Build Documentation  (${{ needs.conf.outputs.latest_python }}, ubuntu-latest)
-    needs: ["conf", "lint"]
-    runs-on: "ubuntu-latest"
+    name: Build the documentation
+    needs: lint
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: conda-incubator/setup-miniconda@v3
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          auto-update-conda: true
-          python-version: ${{ env.latest_python }}
-          miniforge-version: ${{ env.miniforge_version }}
-          miniforge-variant: ${{ env.miniforge_variant }}
-          environment-file: ci/conda_host_env.yml
-      - name: Install dependencies
-        shell: bash -l {0}
-        run: |
-          pip install -r ci/requirements.doc.txt
-          pip install .
-          conda list
-      - name: Make docs
-        shell: bash -l {0}
-        run: make doc
+          python-version: '3.14'
+      - run: pip install -r ci/requirements.doc.txt '.[all]'
+      - run: make doc
 
-  test-all:
-    name: Test (${{ matrix.python_version }}, ${{ matrix.os }}, ${{ fromJSON('["pypi", "conda"]')[matrix.use_conda] }})
-    needs: ["conf", "lint"]
+  test:
+    name: Test (${{ matrix.python }}, ${{ matrix.os }})
+    needs: lint
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest, ubuntu-24.04-arm, macos-15-intel]
-        python_version: ${{ fromJSON(needs.conf.outputs.supported_pythons) }}
-        use_conda: [true, false]
+        # biom is pure Python, so the platforms only need the oldest and the
+        # newest version of it
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+        python: ['3.11', '3.14']
+        include:
+          - {os: ubuntu-latest, python: '3.12'}
+          - {os: ubuntu-latest, python: '3.13'}
     steps:
-      - uses: actions/checkout@v4
-      - uses: conda-incubator/setup-miniconda@v3
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          auto-update-conda: true
-          python-version: ${{ matrix.python_version }}
-          miniforge-version: ${{ env.miniforge_version }}
-          miniforge-variant: ${{ env.miniforge_variant }}
+          python-version: ${{ matrix.python }}
+      - run: pip install -e '.[all,test]'
+      - run: pytest
+      - run: bash usage_tests.sh
+
+  test-conda:
+    # conda-forge has its own builds, and names, of the dependencies
+    name: Test with conda
+    needs: lint
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          miniforge-version: latest
+          conda-remove-defaults: true
+          python-version: '3.13'
           environment-file: ci/conda_host_env.yml
-      - name: Install dependencies (conda)
-        if: ${{ matrix.use_conda }}
-        shell: bash -l {0}
-        run: |
-          conda install -q --yes -c conda-forge --file ci/conda_requirements.txt
-          pip install -e . --no-deps
-          conda list
-      - name: Install dependencies (pip)
-        if: ${{ !matrix.use_conda }}
-        shell: bash -l {0}
-        run: |
-          pip install -e .
-          conda list
-      - name: Run unit tests
-        shell: bash -l {0}
-        run: make test
+          activate-environment: testing
+      - run: conda install -q --yes -c conda-forge --file ci/conda_requirements.txt
+      - run: pip install -e . --no-deps
+      - run: pytest
+      - run: bash usage_tests.sh
+
+  test-minimal:
+    # h5py, scipy and pandas are optional, and so must not be needed
+    name: Test without optional dependencies
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - run: pip install -e . pytest
+      - run: pytest biom/tests/test_engine.py biom/tests/test_matrix.py biom/tests/test_optional.py
+
+  test-lowest:
+    # the lower bounds in pyproject.toml are only true if they are tested
+    name: Test the lowest supported dependencies
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv venv --python 3.11
+      - run: uv pip install --resolution lowest-direct -e '.[test]'
+      - run: uv run --no-sync pytest

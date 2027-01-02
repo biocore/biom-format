@@ -6,12 +6,9 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-
-import click
-
 from biom import load_table
-from biom.cli import cli
-from biom.cli.util import write_biom_table
+from biom.cli.util import (command, input_file, option, output_file,
+                           write_biom_table)
 from biom.parse import MetadataMap
 
 
@@ -37,59 +34,57 @@ observation_metadata_formatters = {
 }
 
 
-@cli.command(name='convert')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input BIOM table')
-@click.option('-o', '--output-fp', required=True,
-              type=click.Path(exists=False, dir_okay=False),
-              help='The output BIOM table')
-@click.option('-m', '--sample-metadata-fp', required=False,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The sample metadata mapping file (will add sample '
-                   'metadata to the input BIOM table, if provided).')
-@click.option('--observation-metadata-fp', required=False,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The observation metadata mapping file (will add '
-                   'observation metadata to the input BIOM table, if '
-                   'provided).')
-@click.option('--to-json', default=False, is_flag=True,
-              help='Output as JSON-formatted table.')
-@click.option('--to-hdf5', default=False, is_flag=True,
-              help='Output as HDF5-formatted table.')
-@click.option('--to-tsv', default=False, is_flag=True,
-              help='Output as TSV-formatted (classic) table.')
-@click.option('--collapsed-samples', default=False, is_flag=True,
-              help='If --to_hdf5 is passed and the original table is a '
-                   'BIOM table with collapsed samples, this will '
-                   'update the sample metadata of the table to '
-                   'the supported HDF5 collapsed format.')
-@click.option('--collapsed-observations', default=False, is_flag=True,
-              help='If --to_hdf5 is passed and the original table is a '
-                   'BIOM table with collapsed observations, this will '
-                   'update the observation metadata of the table '
-                   'to the supported HDF5 collapsed format.')
-@click.option('--header-key', required=False, type=click.STRING,
-              help='The observation metadata to include from the input '
-                   'BIOM table file when creating a tsv table file. '
-                   'By default no observation metadata will be included.')
-@click.option('--output-metadata-id', required=False, type=click.STRING,
-              help='The name to be given to the observation metadata '
-                   'column when creating a tsv table file if the column '
-                   'should be renamed.')
-@click.option('--table-type', required=False,
-              type=click.Choice(table_types),
-              help='The type of the table.')
-@click.option('--process-obs-metadata', required=False,
-              type=click.Choice(
-                observation_metadata_types),
-              help='Process metadata associated with observations when '
-              'converting from a classic table.')
-@click.option('--tsv-metadata-formatter', required=False,
-              default='sc_separated',
-              type=click.Choice(
-                observation_metadata_formatters),
-              help='Method for formatting the observation metadata.')
+@command('convert')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input BIOM table')
+@option('-o', '--output-fp', required=True,
+        type=output_file,
+        help='The output BIOM table')
+@option('-m', '--sample-metadata-fp',
+        type=input_file,
+        help='The sample metadata mapping file (will add sample '
+             'metadata to the input BIOM table, if provided).')
+@option('--observation-metadata-fp',
+        type=input_file,
+        help='The observation metadata mapping file (will add '
+             'observation metadata to the input BIOM table, if '
+             'provided).')
+@option('--to-json', action='store_true',
+        help='Output as JSON-formatted table.')
+@option('--to-hdf5', action='store_true',
+        help='Output as HDF5-formatted table.')
+@option('--to-tsv', action='store_true',
+        help='Output as TSV-formatted (classic) table.')
+@option('--collapsed-samples', action='store_true',
+        help='If --to_hdf5 is passed and the original table is a '
+             'BIOM table with collapsed samples, this will '
+             'update the sample metadata of the table to '
+             'the supported HDF5 collapsed format.')
+@option('--collapsed-observations', action='store_true',
+        help='If --to_hdf5 is passed and the original table is a '
+             'BIOM table with collapsed observations, this will '
+             'update the observation metadata of the table '
+             'to the supported HDF5 collapsed format.')
+@option('--header-key',
+        help='The observation metadata to include from the input '
+             'BIOM table file when creating a tsv table file. '
+             'By default no observation metadata will be included.')
+@option('--output-metadata-id',
+        help='The name to be given to the observation metadata '
+             'column when creating a tsv table file if the column '
+             'should be renamed.')
+@option('--table-type',
+        choices=table_types,
+        help='The type of the table.')
+@option('--process-obs-metadata',
+        choices=observation_metadata_types,
+        help='Process metadata associated with observations when '
+        'converting from a classic table.')
+@option('--tsv-metadata-formatter',
+        default='sc_separated',
+        choices=observation_metadata_formatters,
+        help='Method for formatting the observation metadata.')
 def convert(input_fp, output_fp, sample_metadata_fp, observation_metadata_fp,
             to_json, to_hdf5, to_tsv, collapsed_samples,
             collapsed_observations, header_key, output_metadata_id, table_type,
@@ -194,15 +189,11 @@ def _convert(table, output_filepath, sample_metadata=None,
         if collapsed_observations:
             metadata = [{'collapsed_ids': sorted(md.keys())}
                         for md in result.metadata(axis='observation')]
-            result._observation_metadata = metadata
+            result._set_metadata(metadata, 'observation')
         if collapsed_samples:
             metadata = [{'collapsed_ids': sorted(md.keys())}
                         for md in result.metadata()]
-            result._sample_metadata = metadata
-        if collapsed_observations or collapsed_samples:
-            # We have changed the metadata, it is safer to make sure that
-            # it is correct
-            result._cast_metadata()
+            result._set_metadata(metadata, 'sample')
     write_biom_table(result, fmt, output_filepath)
 
     return

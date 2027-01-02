@@ -19,8 +19,22 @@ $ conda install -c conda-forge biom-format
 Alternatively, you can install the latest version through [PyPI](https://pypi.org/):
 
 ```
-$ pip install biom-format
+$ pip install "biom-format[all]"
 ```
+
+`[all]` adds the optional dependencies: h5py (metadata in BIOM files), scipy (`Table.matrix_data`), pandas and anndata.
+
+Limiting threads and memory
+---------------------------
+
+By default, each process using biom-format can use all of its CPUs, and DuckDB can use up to 80% of the memory. On a shared machine, or when running many processes at once, two environment variables lower this:
+
+```
+$ export BIOM_THREADS=4
+$ export BIOM_MAX_MEMORY=8GB
+```
+
+`BIOM_MAX_MEMORY` limits the working memory of DuckDB, which uses the disk when it needs more. The tables themselves are not included.
 
 Getting help
 ------------

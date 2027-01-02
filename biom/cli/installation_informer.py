@@ -6,15 +6,13 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-
 import sys
+from importlib.metadata import PackageNotFoundError, version
 
-import click
-
-from biom.cli import cli
+from biom.cli.util import command
 
 
-@cli.command(name='show-install-info')
+@command('show-install-info')
 def show_install_info():
     """Provide information about the biom-format installation.
 
@@ -29,7 +27,7 @@ def show_install_info():
     $ biom show-install-info
 
     """
-    click.echo(_show_install_info())
+    print(_show_install_info())
 
 
 def _show_install_info():
@@ -60,36 +58,19 @@ def _get_system_info():
 
 
 def _get_dependency_version_info():
-    not_installed_msg = "Not installed"
+    def get_version(package, missing="Not installed (optional)"):
+        try:
+            return version(package)
+        except PackageNotFoundError:
+            return missing
 
-    try:
-        from click import __version__ as click_lib_version
-    except ImportError:
-        click_lib_version = not_installed_msg
-
-    try:
-        from numpy import __version__ as numpy_lib_version
-    except ImportError:
-        numpy_lib_version = ("ERROR: Not installed - this is required! "
-                             "(This will also cause the BIOM library to "
-                             "not be importable.)")
-
-    try:
-        from scipy import __version__ as scipy_lib_version
-    except ImportError:
-        scipy_lib_version = not_installed_msg
-
-    try:
-        from h5py import __version__ as h5py_lib_version
-    except ImportError:
-        h5py_lib_version = ("WARNING: Not installed - this is an optional "
-                            "dependency. It is strongly recommended for "
-                            "large datasets.")
-
-    return (("click version", click_lib_version),
-            ("NumPy version", numpy_lib_version),
-            ("SciPy version", scipy_lib_version),
-            ("h5py version", h5py_lib_version))
+    return (("DuckDB version", get_version('duckdb')),
+            ("NumPy version", get_version('numpy')),
+            ("SciPy version", get_version('scipy')),
+            ("pandas version", get_version('pandas')),
+            ("h5py version", get_version(
+                'h5py', "Not installed (optional). It is needed for metadata "
+                        "in HDF5 files.")))
 
 
 def _get_package_info():

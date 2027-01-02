@@ -6,22 +6,20 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-import click
-
 from biom import load_table
-from biom.cli import cli
+from biom.cli.util import command, input_file, option, output_file
 
 
-@cli.command(name='export-metadata')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input BIOM table')
-@click.option('-m', '--sample-metadata-fp', required=False,
-              type=click.Path(exists=False, dir_okay=False),
-              help='The sample metadata output file.')
-@click.option('--observation-metadata-fp', required=False,
-              type=click.Path(exists=False, dir_okay=False),
-              help='The observation metadata output file.')
+@command('export-metadata')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input BIOM table')
+@option('-m', '--sample-metadata-fp',
+        type=output_file,
+        help='The sample metadata output file.')
+@option('--observation-metadata-fp',
+        type=output_file,
+        help='The observation metadata output file.')
 def export_metadata(input_fp, sample_metadata_fp, observation_metadata_fp):
     """Export metadata as TSV.
 
@@ -47,5 +45,4 @@ def _export_metadata(table, axis, input_fp, output_fp):
         metadata = table.metadata_to_dataframe(axis)
         metadata.to_csv(output_fp, sep='\t')
     except KeyError:
-        click.echo('File {} does not contain {} metadata'.format(input_fp,
-                                                                 axis))
+        print(f'File {input_fp} does not contain {axis} metadata')

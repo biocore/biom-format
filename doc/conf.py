@@ -79,7 +79,7 @@ release = "2.1.18"
 
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
-exclude_patterns = ['_build', '_templates/autosummary/*.rst', 'sphinxext']
+exclude_patterns = ['_build', '_templates/autosummary/*.rst']
 
 # The reST default role (used for this markup: `text`) to use for all documents.
 #default_role = None

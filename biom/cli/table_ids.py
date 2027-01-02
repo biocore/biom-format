@@ -6,18 +6,16 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-import click
-
-from biom.cli import cli
 from biom import load_table
+from biom.cli.util import command, input_file, option
 
 
-@cli.command(name='table-ids')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input BIOM table')
-@click.option('--observations', default=False, is_flag=True,
-              help="Grab observation IDs")
+@command('table-ids')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input BIOM table')
+@option('--observations', action='store_true',
+        help="Grab observation IDs")
 def summarize_table(input_fp, observations):
     """Dump IDs in a table.
 
@@ -35,4 +33,4 @@ def summarize_table(input_fp, observations):
     """
     tab = load_table(input_fp)
     for id_ in tab.ids(axis='observation' if observations else 'sample'):
-        click.echo(id_)
+        print(id_)

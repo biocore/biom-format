@@ -59,12 +59,16 @@ Installing the ``biom-format`` Python package
 
 To install the latest release of the ``biom-format`` Python package::
 
-    pip install numpy
-    pip install biom-format
+    pip install "biom-format[all]"
 
-To work with BIOM 2.0+ files::
+This includes every optional dependency. ``pip install biom-format`` installs none of them, and they can be chosen individually:
 
-    pip install h5py
+- ``biom-format[hdf5]``: h5py, for metadata in BIOM 2.1 files. Without it, files are read and written by the `miint <https://github.com/the-miint/duckdb-miint>`_ extension for DuckDB, which is downloaded when first used. It supports IDs and counts only, and isn't available for Windows, or macOS on Intel.
+- ``biom-format[scipy]``: for ``Table.matrix_data`` and sparse vectors.
+- ``biom-format[pandas]``: for ``Table.to_dataframe`` and ``Table.metadata_to_dataframe``.
+- ``biom-format[anndata]``: for ``Table.to_anndata``.
+
+Support for the BIOM 1.0 (JSON) and tab-delimited formats is deprecated, and will be removed in a future version.
 
 To see a list of all ``biom`` commands, run::
 

@@ -9,8 +9,8 @@
 import os
 import unittest
 
+from biom import example_table
 from biom.cli.table_subsetter import _subset_table
-from biom.parse import parse_biom_table
 
 
 class TestSubsetTable(unittest.TestCase):
@@ -22,7 +22,7 @@ class TestSubsetTable(unittest.TestCase):
         """Correctly subsets samples in a table."""
         obs = _subset_table(json_table_str=self.biom_str1, axis='sample',
                             ids=['f4', 'f2'], hdf5_biom=None)
-        obs = parse_biom_table(list(obs[0]))
+        obs = obs[0]
         self.assertEqual(len(obs.ids()), 2)
         self.assertEqual(len(obs.ids(axis='observation')), 14)
         self.assertTrue('f4' in obs.ids())
@@ -32,11 +32,18 @@ class TestSubsetTable(unittest.TestCase):
         """Correctly subsets observations in a table."""
         obs = _subset_table(json_table_str=self.biom_str1, axis='observation',
                             ids=['None2', '879972'], hdf5_biom=None)
-        obs = parse_biom_table(list(obs[0]))
+        obs = obs[0]
         self.assertEqual(len(obs.ids()), 9)
         self.assertEqual(len(obs.ids(axis='observation')), 2)
         self.assertTrue('None2' in obs.ids(axis='observation'))
         self.assertTrue('879972' in obs.ids(axis='observation'))
+
+    def test_subset_keeps_the_table_id(self):
+        table = example_table.copy()
+        table.table_id = 'my id'
+        obs, _ = _subset_table(json_table_str=table.to_json('x'), ids=['S1'],
+                               axis='sample', hdf5_biom=None)
+        self.assertEqual(obs.table_id, 'my id')
 
     def test_invalid_input(self):
         """Correctly raises politically correct error upon invalid input."""

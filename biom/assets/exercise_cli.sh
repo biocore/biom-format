@@ -1,13 +1,18 @@
 #!/bin/bash
-set -xe
+set -xeuo pipefail
 
-table=examples/min_sparse_otu_table_hdf5.biom
-obsmd=examples/obs_md.txt
+table=$PWD/examples/min_sparse_otu_table_hdf5.biom
+obsmd=$PWD/examples/obs_md.txt
 if [[ ! -f ${table} ]];
 then
     echo "This script expects to operate in the base repository directory"
     exit 1
 fi
+
+# don't leave files in the repository
+tmp=$(mktemp -d)
+trap 'rm -r "$tmp"' EXIT
+cd "$tmp"
 
 biom show-install-info
 biom validate-table -i $table

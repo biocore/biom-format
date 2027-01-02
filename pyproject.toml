@@ -1,12 +1,12 @@
 [build-system]
-requires = ["setuptools","wheel", "numpy", "cython"]
+requires = ["setuptools >= 77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "biom_format"
 dynamic = ["version"]
 description = "Biological Observation Matrix (BIOM) format"
-requires-python = ">= 3.9"
+requires-python = ">= 3.11"
 readme = "README.md"
 authors = [
     {name = "Daniel McDonald", email = "damcdonald@ucsd.edu"},
@@ -24,18 +24,16 @@ authors = [
     {name = "Folker Meyer"},
     {name = "Rob Knight"}
 ]
-license = { text = "BSD" }
+license = "BSD-3-Clause"
+license-files = ["COPYING.txt", "licenses/*"]
 classifiers = [
-    "Development Status :: 4 - Beta",
-    "License :: OSI Approved :: BSD License",
+    "Development Status :: 5 - Production/Stable",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -47,46 +45,49 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
 ]
 dependencies = [
-    "click",
-    "numpy >= 1.9.2",
-    "scipy >= 1.3.1",
-    "pandas >= 0.20.0",
-    "h5py",
+    "duckdb >= 2.0.0",
+    "numpy >= 1.23.2",
 ]
 
 [project.optional-dependencies]
-# Corresponds to the old `extras_require`
+# metadata in, and every feature of, HDF5 files
+hdf5 = ["h5py >= 3.8.0"]
+# Table.matrix_data, and sparse vectors
+scipy = ["scipy >= 1.9.2"]
+# Table.to_dataframe and Table.metadata_to_dataframe
+pandas = ["pandas >= 1.5.0", "scipy >= 1.9.2"]
+# Table.to_anndata
+anndata = ["anndata", "pandas >= 1.5.0", "scipy >= 1.9.2"]
+all = ["biom_format[hdf5,scipy,pandas,anndata]"]
 test = [
-    "pytest>=6.2.4",
-    "pytest-cov",
-    "flake8",
+    "biom_format[hdf5,scipy,pandas]",
+    "pytest >= 6.2.4",
+    "pytest-cov >= 4.0",
 ]
-hdf5 = ["h5py >= 2.2.0"]
-anndata = ["anndata"]
 
 [project.urls]
-Homepage = "http://www.biom-format.org"
+Homepage = "https://biom-format.org"
+Repository = "https://github.com/biocore/biom-format"
 
 [project.scripts]
 biom = "biom.cli:cli"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
-where = ["."]
+include = ["biom*"]
+exclude = ["biom.assets*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"biom.tests.test_data" = ["*"]
+"biom.tests.test_cli" = ["test_data/*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "biom.util.__version__"}
 
-[tool.cibuildwheel]
-test-command = "pytest --pyargs biom.tests"
-test-requires = ["pytest", "numpy"]
-
-# Skip 32-bit builds, PyPy, and musllinux
-skip = ["*-win32", "*-manylinux_i686", "pp*", "*-musllinux*"]
-
-# Python versions to build
-build = "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
-
 [tool.pytest.ini_options]
-addopts = ["--ignore=biom/assets/exercise_api.py "]
+addopts = ["--ignore=biom/assets"]
 doctest_optionflags = [ "NORMALIZE_WHITESPACE", "IGNORE_EXCEPTION_DETAIL" ]
 testpaths = ["biom"]

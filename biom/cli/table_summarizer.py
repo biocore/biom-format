@@ -6,30 +6,28 @@
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-
 from operator import itemgetter
 import locale
 
-import click
 from numpy import std
 
 from biom import load_table
-from biom.cli import cli
+from biom.cli.util import command, input_file, option, output_file
 from biom.util import compute_counts_per_sample_stats
 
 
-@cli.command(name='summarize-table')
-@click.option('-i', '--input-fp', required=True,
-              type=click.Path(exists=True, dir_okay=False),
-              help='The input BIOM table')
-@click.option('-o', '--output-fp', default=None,
-              type=click.Path(writable=True, dir_okay=False),
-              help='An output file-path')
-@click.option('--qualitative', default=False, is_flag=True,
-              help="Present counts as number of unique observation ids per"
-                   " sample, rather than counts of observations per sample.")
-@click.option('--observations', default=False, is_flag=True,
-              help="Summarize over observations")
+@command('summarize-table')
+@option('-i', '--input-fp', required=True,
+        type=input_file,
+        help='The input BIOM table')
+@option('-o', '--output-fp', default=None,
+        type=output_file,
+        help='An output file-path')
+@option('--qualitative', action='store_true',
+        help="Present counts as number of unique observation ids per"
+             " sample, rather than counts of observations per sample.")
+@option('--observations', action='store_true',
+        help="Summarize over observations")
 def summarize_table(input_fp, output_fp, qualitative, observations):
     """Summarize sample or observation data in a BIOM table.
 
@@ -50,7 +48,7 @@ def summarize_table(input_fp, output_fp, qualitative, observations):
         with open(output_fp, 'w') as fh:
             fh.write(result)
     else:
-        click.echo(result)
+        print(result)
 
 
 def _summarize_table(table, qualitative=False, observations=False):
