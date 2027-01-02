@@ -119,7 +119,7 @@ jobs:
       - name: Install
         run: pip install -e . pytest
       - name: Run unit tests
-        run: pytest biom/tests/test_matrix.py biom/tests/test_optional.py
+        run: pytest biom/tests/test_engine.py biom/tests/test_matrix.py biom/tests/test_optional.py
 
   test-lowest:
     # the lower bounds in pyproject.toml are only true if they are tested

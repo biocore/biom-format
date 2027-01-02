@@ -11,6 +11,11 @@ Tables keep their data in numpy arrays, which DuckDB scans without copying. No
 data lives in DuckDB itself, so a connection is disposable. They are closed
 before a fork, as DuckDB's threads would not exist in the child, and reopened
 when next needed.
+
+Two environment variables limit the resources of each process, for shared
+machines and for running many processes at once: BIOM_THREADS, and
+BIOM_MAX_MEMORY for the memory of DuckDB, such as 4GB. The latter does not
+include the numpy arrays.
 """
 
 import os
@@ -28,11 +33,20 @@ def _n_cpus():
 
 
 @lru_cache(maxsize=None)
-def _database(pid, threads):
-    # DuckDB spills to .tmp in the working directory unless told otherwise
-    spill = os.path.join(tempfile.gettempdir(), f'biom-duckdb-{pid}')
-    return duckdb.connect(config={'threads': threads,
-                                  'temp_directory': spill})
+def _database(pid, threads, max_memory):
+    config = {
+        'threads': threads,
+        # DuckDB spills to .tmp in the working directory unless told otherwise
+        'temp_directory': os.path.join(tempfile.gettempdir(),
+                                       f'biom-duckdb-{pid}')}
+    if max_memory:
+        config['max_memory'] = max_memory
+    try:
+        return duckdb.connect(config=config)
+    except duckdb.Error as e:
+        raise ValueError(f"Could not start DuckDB with BIOM_THREADS="
+                         f"{threads!r} and BIOM_MAX_MEMORY={max_memory!r}: "
+                         f"{e}") from e
 
 
 if hasattr(os, 'register_at_fork'):  # not on Windows
@@ -48,7 +62,9 @@ def connect(ordered=False):
         Run on a single thread. Floating point addition depends on the order
         of its terms, so a parallel sum of fractions varies between runs.
     """
-    return _database(os.getpid(), 1 if ordered else _n_cpus()).cursor()
+    threads = 1 if ordered else os.environ.get('BIOM_THREADS') or _n_cpus()
+    return _database(os.getpid(), threads,
+                     os.environ.get('BIOM_MAX_MEMORY')).cursor()
 
 
 def query(sql, relations, params=None, ordered=False):
