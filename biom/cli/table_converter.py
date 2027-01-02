@@ -194,15 +194,11 @@ def _convert(table, output_filepath, sample_metadata=None,
         if collapsed_observations:
             metadata = [{'collapsed_ids': sorted(md.keys())}
                         for md in result.metadata(axis='observation')]
-            result._observation_metadata = metadata
+            result._set_metadata(metadata, 'observation')
         if collapsed_samples:
             metadata = [{'collapsed_ids': sorted(md.keys())}
                         for md in result.metadata()]
-            result._sample_metadata = metadata
-        if collapsed_observations or collapsed_samples:
-            # We have changed the metadata, it is safer to make sure that
-            # it is correct
-            result._cast_metadata()
+            result._set_metadata(metadata, 'sample')
     write_biom_table(result, fmt, output_filepath)
 
     return

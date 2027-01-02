@@ -12,7 +12,6 @@ from tempfile import NamedTemporaryFile
 from unittest import TestCase, main
 from io import StringIO
 from datetime import datetime
-import warnings
 
 import numpy.testing as npt
 import numpy as np
@@ -26,11 +25,9 @@ from biom import example_table, load_table, concat
 from biom.exception import (UnknownAxisError, UnknownIDError, TableException,
                             DisjointIDError)
 from biom.util import unzip, H5PY_VLEN_STR
-from biom.table import (Table, prefer_self, index_list, list_nparray_to_sparse,
-                        list_dict_to_sparse, dict_to_sparse,
-                        coo_arrays_to_sparse, list_list_to_sparse,
-                        nparray_to_sparse, list_sparse_to_sparse,
-                        _identify_bad_value, general_parser)
+from biom._matrix import coo_from_input
+from biom.table import (Table, prefer_self, index_list, _identify_bad_value,
+                        general_parser)
 from biom.parse import parse_biom_table
 from biom.err import errstate
 import h5py
@@ -61,6 +58,11 @@ __license__ = "BSD"
 __url__ = "http://biom-format.org"
 __maintainer__ = "Daniel McDonald"
 __email__ = "daniel.mcdonald@colorado.edu"
+
+
+def _to_sparse(data, shape=None):
+    """The matrix of a Table constructed with data"""
+    return csr_matrix(coo_from_input(data, shape).toarray())
 
 
 class SupportTests(TestCase):
@@ -115,39 +117,30 @@ class SupportTests(TestCase):
             example_table.head(5, 0)
 
     def test_remove_empty_sample(self):
-        wrn = "Changing the sparsity structure of a csr_matrix is expensive. lil_matrix is more efficient."  # noqa
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=wrn)
-            t = example_table.copy()
-            t._data[:, 0] = 0
-            t.remove_empty()
-            exp = example_table.filter({'S2', 'S3'}, inplace=False)
-            self.assertEqual(t, exp)
+        t = example_table.transform(lambda v, i, m: v * (i != 'S1'),
+                                    inplace=False)
+        t.remove_empty()
+        exp = example_table.filter({'S2', 'S3'}, inplace=False)
+        self.assertEqual(t, exp)
 
     def test_remove_empty_obs(self):
-        wrn = "Changing the sparsity structure of a csr_matrix is expensive. lil_matrix is more efficient."  # noqa
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=wrn)
-            t = example_table.copy()
-            t._data[0, :] = 0
-            t.remove_empty()
-            exp = example_table.filter({'O2', }, axis='observation',
-                                       inplace=False)
-            self.assertEqual(t, exp)
+        t = example_table.transform(lambda v, i, m: v * (i != 'O1'),
+                                    axis='observation', inplace=False)
+        t.remove_empty()
+        exp = example_table.filter({'O2', }, axis='observation',
+                                   inplace=False)
+        self.assertEqual(t, exp)
 
     def test_remove_empty_both(self):
-        wrn = "Changing the sparsity structure of a csr_matrix is expensive. lil_matrix is more efficient."  # noqa
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=wrn)
-            t = example_table.copy()
-            t._data[:, 0] = 0
-            t._data[0, :] = 0
-            obs_base = t.copy()
+        obs_base = example_table.transform(lambda v, i, m: v * (i != 'S1'),
+                                           inplace=False)
+        obs_base.transform(lambda v, i, m: v * (i != 'O1'),
+                           axis='observation')
 
-            obs = obs_base.remove_empty(inplace=False)
-            exp = example_table.filter({'S2', 'S3'}, inplace=False)
-            exp = exp.filter({'O2', }, axis='observation', inplace=False)
-            self.assertEqual(obs, exp)
+        obs = obs_base.remove_empty(inplace=False)
+        exp = example_table.filter({'S2', 'S3'}, inplace=False)
+        exp = exp.filter({'O2', }, axis='observation', inplace=False)
+        self.assertEqual(obs, exp)
 
     def test_remove_empty_identity(self):
         obs = example_table.copy()
@@ -392,7 +385,7 @@ class SupportTests(TestCase):
         samp_ids = ['1', '2', '3', '4']
         obs_ids = ['a', 'b', 'c']
         nparray = np.array([[1, 2, 3, 4], [-1, 6, 7, 8], [9, 10, 11, 12]])
-        data = nparray_to_sparse(
+        data = _to_sparse(
             np.array([[1, 2, 3, 4], [-1, 6, 7, 8], [9, 10, 11, 12]]))
         exp = Table(data, obs_ids, samp_ids)
         obs = Table(nparray, obs_ids, samp_ids)
@@ -405,7 +398,7 @@ class SupportTests(TestCase):
         obs_ids = ['a', 'b', 'c']
         list_np = [np.array([1, 2, 3, 4]), np.array([5, 6, 7, 8]),
                    np.array([9, 10, 11, 12])]
-        data = list_nparray_to_sparse(list_np)
+        data = _to_sparse(list_np)
         exp = Table(data, obs_ids, samp_ids)
         obs = Table(list_np, obs_ids, samp_ids)
         self.assertEqual(obs, exp)
@@ -420,7 +413,7 @@ class SupportTests(TestCase):
         d_input[0, 0] = 1
         d_input[0, 10] = 5
         d_input[100, 23] = -3
-        data = nparray_to_sparse(d_input)
+        data = _to_sparse(d_input)
         exp = Table(data, obs_ids, samp_ids)
         obs = Table(dict_input, obs_ids, samp_ids)
         self.assertEqual(obs, exp)
@@ -435,7 +428,7 @@ class SupportTests(TestCase):
         ld_input[0, 10] = 2
         ld_input[1, 1] = 15
         ld_input[2, 3] = 7
-        data = nparray_to_sparse(ld_input)
+        data = _to_sparse(ld_input)
         exp = Table(data, obs_ids, samp_ids)
         list_dict = [{(0, 5): 10, (10, 10): 2}, {(0, 1): 15}, {(0, 3): 7}]
         obs = Table(list_dict, obs_ids, samp_ids)
@@ -570,7 +563,7 @@ class TableTests(TestCase):
                 os.remove(f)
 
     def test_data_property(self):
-        exp = self.simple_derived._data
+        exp = csr_matrix(np.array([[5, 6], [7, 8]]))
         obs = self.simple_derived.matrix_data
         self.assertEqual((obs != exp).nnz, 0)
 
@@ -689,7 +682,7 @@ class TableTests(TestCase):
         t = Table.from_hdf5(h5py.File('test_data/test_grp_metadata.biom', 'r'))
         os.chdir(cwd)
         obs = t.group_metadata(axis='observation')
-        self.assertEqual(obs, {'tree': '(GG_OTU_5:0.1,(GG_OTU_3:0.1,GG_OTU_4:0.5):0.1,(GG_OTU_1:0.3,GG_OTU_2:0.4):0.1);'})  # noqa
+        self.assertEqual(obs, {'tree': ('newick', '(GG_OTU_5:0.1,(GG_OTU_3:0.1,GG_OTU_4:0.5):0.1,(GG_OTU_1:0.3,GG_OTU_2:0.4):0.1);')})  # noqa
 
     def test_from_hdf5(self):
         """Parse a hdf5 formatted BIOM table"""
@@ -1463,8 +1456,8 @@ class TableTests(TestCase):
         """Index all the ids!!!"""
         exp_samp = {1: 0, 2: 1}
         exp_obs = {3: 0, 4: 1}
-        self.assertEqual(self.simple_derived._sample_index, exp_samp)
-        self.assertEqual(self.simple_derived._obs_index, exp_obs)
+        self.assertEqual(self.simple_derived._index('sample'), exp_samp)
+        self.assertEqual(self.simple_derived._index('observation'), exp_obs)
 
     def test_sample_exists(self):
         """Verify samples exist!"""
@@ -1482,22 +1475,6 @@ class TableTests(TestCase):
         """Verify ValueError raised!"""
         with self.assertRaises(UnknownAxisError):
             self.simple_derived.exists(3, axis="fooz")
-
-    def test_union_id_order(self):
-        """Combine unique ids, union"""
-        a = [1, 2, 3, 4]
-        b = [3, 4, 5, 6, 0, 'a']
-        exp = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 0: 6, 'a': 7}
-        obs = self.st1._union_id_order(a, b)
-        self.assertEqual(obs, exp)
-
-    def test_intersect_id_order(self):
-        """Combine ids, intersection"""
-        a = [1, 2, 3, 4]
-        b = [3, 4, 5, 6, 0, 'a']
-        exp = {3: 0, 4: 1}
-        obs = self.st1._intersect_id_order(a, b)
-        self.assertEqual(obs, exp)
 
     def test_verify_metadata(self):
         """Make sure the metadata is sane (including obs/sample ids)"""
@@ -2126,28 +2103,6 @@ class TableTests(TestCase):
         self.assertFalse(self.simple_derived.is_empty())
         self.assertTrue(Table(np.array([[]]), [], []).is_empty())
 
-    def test_convert_vector_to_dense(self):
-        """Properly converts ScipySparseMat vectors to dense numpy repr."""
-        input_row = lil_matrix((1, 3))
-        input_row[(0, 0)] = 1
-        input_row[(0, 2)] = 3
-        exp = np.array([1, 0, 3])
-        obs = self.row_vec._to_dense(input_row)
-        npt.assert_array_equal(obs, exp)
-
-        input_row = lil_matrix((3, 1))
-        input_row[(0, 0)] = 1
-        input_row[(2, 0)] = 3
-        exp = np.array([1, 0, 3])
-        obs = self.row_vec._to_dense(input_row)
-        npt.assert_array_equal(obs, exp)
-
-        input_row = lil_matrix((1, 1))
-        input_row[(0, 0)] = 42
-        exp = np.array([42])
-        obs = self.single_ele._to_dense(input_row)
-        npt.assert_array_equal(obs, exp)
-
     def test_length(self):
         npt.assert_array_equal(self.null1.length(), 0)
         npt.assert_array_equal(self.null2.length(axis='sample'), 42)
@@ -2190,13 +2145,12 @@ class TableTests(TestCase):
         self.assertEqual(self.explicit_zeros.nnz, 4)
 
     def test_nnz_issue_727(self):
-        wrn = "Changing the sparsity structure of a csr_matrix is expensive. lil_matrix is more efficient."  # noqa
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=wrn)
-            tab = Table(np.array([[0, 1], [0, 0]]), ['a', 'b'], ['1', '2'])
-            self.assertEqual(tab.nnz, 1)
-            tab._data[0, 0] = 0
-            self.assertEqual(tab.nnz, 1)
+        tab = Table(np.array([[0, 1], [0, 0]]), ['a', 'b'], ['1', '2'])
+        self.assertEqual(tab.nnz, 1)
+        explicit_zero = csr_matrix(([0, 1], ([0, 0], [0, 1])), shape=(2, 2))
+        self.assertEqual(explicit_zero.nnz, 2)
+        tab = Table(explicit_zero, ['a', 'b'], ['1', '2'])
+        self.assertEqual(tab.nnz, 1)
 
     def test_get_row(self):
         """Test grabbing a row from the matrix."""
@@ -2248,8 +2202,8 @@ class TableTests(TestCase):
                      ['o1', 'o2'], ['s1', 's2', 's3'])
         self.assertTrue(self.mat1 == mat2)
 
-        mat2._data = mat2._data.tolil()
-        self.assertNotEqual(self.mat1._data.format, mat2._data.format)
+        mat2 = Table(mat2.matrix_data.tolil(),
+                     ['o1', 'o2'], ['s1', 's2', 's3'])
         self.assertEqual(self.mat1, mat2)
 
         # Equality works in both directions.
@@ -2503,11 +2457,11 @@ class SparseTableTests(TestCase):
         obs = self.st1.update_ids({'1': 'x', '2': 'y'}, axis='observation',
                                   inplace=False)
         exp_index = {'x': 0, 'y': 1}
-        self.assertEqual(obs._obs_index, exp_index)
+        self.assertEqual(obs._index('observation'), exp_index)
 
         obs = self.st1.update_ids({'a': 'x', 'b': 'y'}, inplace=False)
         exp_index = {'x': 0, 'y': 1}
-        self.assertEqual(obs._sample_index, exp_index)
+        self.assertEqual(obs._index('sample'), exp_index)
 
     def test_other_spmatrix_type(self):
         ss = scipy.sparse
@@ -2539,21 +2493,21 @@ class SparseTableTests(TestCase):
         """table sorted by a function and provided axis"""
         # sort by samples by a function
         sort_f = sorted
-        data_in = nparray_to_sparse(
+        data_in = _to_sparse(
             np.array([[1, 2, 3, 8], [4, 5, 6, 9], [7, 8, 9, 11]]))
         t = Table(data_in, [2, 1, 3], ['c', 'a', 'b', 'd'])
-        exp_data = nparray_to_sparse(
+        exp_data = _to_sparse(
             np.array([[2, 3, 1, 8], [5, 6, 4, 9], [8, 9, 7, 11]]))
         exp = Table(exp_data, [2, 1, 3], ['a', 'b', 'c', 'd'])
         obs = t.sort(sort_f=sort_f)
         self.assertEqual(obs, exp)
         # sort by observation ids by a function
         sort_f = sorted
-        data_in = nparray_to_sparse(
-            np.array([[1, 2, 3, 8], [4, 5, 6, 9], [7, 8, 9, 11]]), float)
+        data_in = _to_sparse(
+            np.array([[1, 2, 3, 8], [4, 5, 6, 9], [7, 8, 9, 11]]))
         t = Table(data_in, [2, 1, 3], ['c', 'a', 'b', 'd'])
-        exp_data = nparray_to_sparse(
-            np.array([[4, 5, 6, 9], [1, 2, 3, 8], [7, 8, 9, 11]]), float)
+        exp_data = _to_sparse(
+            np.array([[4, 5, 6, 9], [1, 2, 3, 8], [7, 8, 9, 11]]))
         exp = Table(exp_data, [1, 2, 3], ['c', 'a', 'b', 'd'])
         obs = t.sort(sort_f=sort_f, axis='observation')
         self.assertEqual(obs, exp)
@@ -2568,14 +2522,14 @@ class SparseTableTests(TestCase):
         self.assertFalse(self.st1 == self.st2)
 
         self.st1._observation_ids = self.st2._observation_ids
-        self.st1._data = nparray_to_sparse(np.array([[1, 2], [10, 20]]))
+        self.st1._coo = coo_from_input(np.array([[1, 2], [10, 20]]), None)
         self.assertFalse(self.st1 == self.st2)
 
     def test_data_equality(self):
         """check equality between tables"""
-        self.assertTrue(self.st1._data_equality(self.st2._data))
-        self.assertTrue(self.st1._data_equality(self.st1._data))
-        self.assertFalse(self.st1._data_equality(self.st3._data))
+        self.assertTrue(self.st1 == self.st2)
+        self.assertTrue(self.st1 == self.st1)
+        self.assertFalse(self.st1 == self.st3)
 
     def test_nonzero(self):
         """Return a list of nonzero positions"""
@@ -2593,7 +2547,8 @@ class SparseTableTests(TestCase):
                 (1, 0): 0, (1, 1): 7, (1, 2): 0, (1, 3): 8,
                 (2, 0): 1, (2, 1): -1, (2, 2): 0, (2, 3): 0}
         st = Table(data, ['1', '2', '3'], ['a', 'b', 'c', 'd'])
-        st._data = st._data.tocsc()
+        st = Table(st.matrix_data.tocsc(), ['1', '2', '3'],
+                   ['a', 'b', 'c', 'd'])
         exp = [('1', 'a'), ('1', 'b'), ('1', 'd'), ('2', 'b'), ('2', 'd'),
                ('3', 'a'), ('3', 'b')]
         obs = list(st.nonzero())
@@ -2640,13 +2595,13 @@ class SparseTableTests(TestCase):
     def test_fast_merge(self):
         data = {(0, 0): 10, (0, 1): 12, (1, 0): 14, (1, 1): 16}
         exp = Table(data, ['1', '2'], ['a', 'b'])
-        obs = self.st1._fast_merge([self.st1])
+        obs = self.st1.merge([self.st1])
         self.assertEqual(obs, exp)
 
     def test_fast_merge_multiple(self):
         data = {(0, 0): 20, (0, 1): 24, (1, 0): 28, (1, 1): 32}
         exp = Table(data, ['1', '2'], ['a', 'b'])
-        obs = self.st1._fast_merge([self.st1, self.st1, self.st1])
+        obs = self.st1.merge([self.st1, self.st1, self.st1])
         self.assertEqual(obs, exp)
 
     def test_fast_merge_nonoverlapping(self):
@@ -2658,7 +2613,7 @@ class SparseTableTests(TestCase):
                               [7, 8, 0],
                               [0, 8, 7]]), ['1', '2', '3'],
                     ['a', 'b', 'd'])
-        obs = t2._fast_merge([self.st1])
+        obs = t2.merge([self.st1])
         self.assertEqual(obs, exp)
 
     def test_merge(self):
@@ -2786,65 +2741,6 @@ class SparseTableTests(TestCase):
         obs = self.st1.delimited_self(observation_column_name='Taxon')
         self.assertEqual(obs, exp)
 
-    def test_conv_to_self_type(self):
-        """Should convert other to sparse type"""
-        exp = lil_matrix((2, 2))
-        exp[(0, 0)] = 5
-        exp[(0, 1)] = 6
-        exp[(1, 0)] = 7
-        exp[(1, 1)] = 8
-        obs = self.st1._conv_to_self_type(self.vals)
-        self.assertEqual((obs != exp).sum(), 0)
-
-        exp = lil_matrix((2, 2))
-        exp[(0, 0)] = 5
-        exp[(0, 1)] = 7
-        exp[(1, 0)] = 6
-        exp[(1, 1)] = 8
-        obs = self.st1._conv_to_self_type(self.vals, transpose=True)
-        self.assertEqual((obs != exp).sum(), 0)
-
-        # passing a single vector
-        exp = lil_matrix((1, 3))
-        exp[(0, 0)] = 2
-        exp[(0, 1)] = 0
-        exp[(0, 2)] = 3
-        obs = self.st1._conv_to_self_type(np.array([2, 0, 3]))
-        self.assertEqual((obs != exp).sum(), 0)
-
-        # passing a list of dicts
-        exp = lil_matrix((2, 3))
-        exp[(0, 0)] = 5
-        exp[(0, 1)] = 6
-        exp[(0, 2)] = 7
-        exp[(1, 0)] = 8
-        exp[(1, 1)] = 9
-        exp[(1, 2)] = 10
-        obs = self.st1._conv_to_self_type([{(0, 0): 5, (0, 1): 6, (0, 2): 7},
-                                           {(1, 0): 8, (1, 1): 9, (1, 2): 10}])
-        self.assertEqual((obs != exp).sum(), 0)
-
-    def test_to_dense(self):
-        """Should convert a self styled vector to numpy type"""
-        input_row = lil_matrix((1, 3))
-        input_row[(0, 0)] = 10
-        exp = np.array([10.0, 0, 0])
-        obs = self.st1._to_dense(input_row)
-        npt.assert_equal(obs, exp)
-
-        input_col = lil_matrix((3, 1))
-        input_col[(0, 0)] = 12
-        exp = np.array([12.0, 0, 0])
-        obs = self.st1._to_dense(input_col)
-        npt.assert_equal(obs, exp)
-
-        # 1x1
-        input_vec = lil_matrix((1, 1))
-        input_vec[(0, 0)] = 42
-        exp = np.array([42.0])
-        obs = self.st1._to_dense(input_vec)
-        npt.assert_equal(obs, exp)
-
     def test_iter_data_dense(self):
         exp = [np.array([5, 7]), np.array([6, 8])]
         obs = list(self.st1.iter_data())
@@ -2903,7 +2799,8 @@ class SparseTableTests(TestCase):
         r2[(0, 1)] = 8
 
         exp = [r1.tocsr(), r2.tocsr()]
-        obs = list(self.st1._iter_obs())
+        obs = list(self.st1.iter_data(dense=False,
+                                      axis='observation'))
 
         for o, e in zip(obs, exp):
             self.assertEqual((o != e).sum(), 0)
@@ -2918,7 +2815,7 @@ class SparseTableTests(TestCase):
         c2[(0, 1)] = 8
 
         exp = [c1.tocsc(), c2.tocsc()]
-        obs = list(self.st1._iter_samp())
+        obs = list(self.st1.iter_data(dense=False))
 
         for o, e in zip(obs, exp):
             self.assertEqual((o != e).sum(), 0)
@@ -3006,11 +2903,11 @@ class SparseTableTests(TestCase):
             self.assertEqual(o, e)
 
     def test_copy_metadata(self):
-        self.st_rich._sample_metadata[0]['foo'] = ['bar']
+        self.st_rich.add_metadata({'a': {'foo': ['bar']}})
         copied_table = self.st_rich.copy()
         copied_table._sample_metadata[0]['foo'].append('bar2')
         self.assertNotEqual(copied_table, self.st_rich)
-        self.st_rich._observation_metadata[0]['foo'] = ['bar']
+        self.st_rich.add_metadata({'1': {'foo': ['bar']}}, 'observation')
         copied_table = self.st_rich.copy()
         copied_table._observation_metadata[0]['foo'].append('bar2')
         self.assertNotEqual(copied_table, self.st_rich)
@@ -3025,7 +2922,7 @@ class SparseTableTests(TestCase):
 
     def test_copy_data(self):
         copied_table = self.st_rich.copy()
-        self.st_rich._data *= 2
+        self.st_rich.transform(lambda v, i, m: v * 2)
         self.assertNotEqual(copied_table, self.st_rich)
 
     def test_filter_table_with_zeros(self):
@@ -3071,10 +2968,12 @@ class SparseTableTests(TestCase):
 
         filtered_table = self.st3.filter(f, inplace=False)
         filtered_table_2 = self.st3.filter(f, inplace=True)
-        self.assertEqual(filtered_table._sample_index, {'b': 0})
-        self.assertEqual(filtered_table._obs_index, {'2': 0, '3': 1})
-        self.assertEqual(filtered_table_2._sample_index, {'b': 0})
-        self.assertEqual(filtered_table_2._obs_index, {'2': 0, '3': 1})
+        self.assertEqual(filtered_table._index('sample'), {'b': 0})
+        self.assertEqual(filtered_table._index('observation'),
+                         {'2': 0, '3': 1})
+        self.assertEqual(filtered_table_2._index('sample'), {'b': 0})
+        self.assertEqual(filtered_table_2._index('observation'),
+                         {'2': 0, '3': 1})
 
     def test_filter_return_type(self):
         def f(vals, id_, md):
@@ -3393,7 +3292,7 @@ class SparseTableTests(TestCase):
 
     def test_pa_works_if_something_has_been_zeroed(self):
         exp = Table(np.array([[0, 1], [1, 0]]), ['5', '6'], ['a', 'b'])
-        self.st7._data[0, 0] = 0
+        self.st7.transform(lambda v, i, m: np.where(v == 5, 0, v))
         self.st7.pa()
         self.assertEqual(self.st7, exp)
 
@@ -4524,24 +4423,6 @@ class SparseTableTests(TestCase):
 
 class SupportTests2(TestCase):
 
-    def test_coo_arrays_to_sparse(self):
-        """convert (values, (row, col)) to scipy"""
-        n_rows, n_cols = 3, 4
-        exp_d = lil_matrix((n_rows, n_cols))
-        exp_d[(0, 0)] = 10
-        exp_d[(1, 3)] = 5
-        exp_d[(2, 1)] = 2
-        exp_d = exp_d.tocoo()
-        exp = lil_matrix((n_rows, n_cols))
-        exp[(0, 0)] = 10
-        exp[(1, 3)] = 5
-        exp[(2, 1)] = 2
-        data = (np.array([5.0, 2.0, 10.0]),
-                (np.array([1, 2, 0]),
-                 np.array([3, 1, 0])))
-        obs = coo_arrays_to_sparse(data, shape=(n_rows, n_cols))
-        self.assertEqual((obs != exp).sum(), 0)
-
     def test_list_list_to_sparse(self):
         """convert [[row,col,value], ...] to scipy"""
         input = [[0, 0, 1], [1, 1, 5.0], [0, 2, 6]]
@@ -4549,7 +4430,7 @@ class SupportTests2(TestCase):
         exp[(0, 0)] = 1.0
         exp[(1, 1)] = 5.0
         exp[(0, 2)] = 6
-        obs = list_list_to_sparse(input)
+        obs = _to_sparse(input, (2, 3))
         self.assertEqual((obs != exp).sum(), 0)
 
     def test_nparray_to_sparse(self):
@@ -4568,7 +4449,7 @@ class SupportTests2(TestCase):
         exp[(2, 1)] = 10
         exp[(2, 2)] = 11
         exp[(2, 3)] = 12
-        obs = nparray_to_sparse(input)
+        obs = _to_sparse(input)
         self.assertEqual((obs != exp).sum(), 0)
 
     def test_list_dict_to_sparse(self):
@@ -4579,7 +4460,7 @@ class SupportTests2(TestCase):
         exp[(0, 1)] = 2
         exp[(1, 2)] = 15
         exp[(2, 3)] = 7
-        obs = list_dict_to_sparse(input)
+        obs = _to_sparse(input)
         self.assertEqual((obs != exp).sum(), 0)
 
     def test_dict_to_sparse(self):
@@ -4589,13 +4470,13 @@ class SupportTests2(TestCase):
         exp[(0, 1)] = 5
         exp[(1, 0)] = 2
         exp[(2, 1)] = 6
-        obs = dict_to_sparse(input)
+        obs = _to_sparse(input, (3, 2))
         self.assertEqual((obs != exp).sum(), 0)
 
     def test_to_sparse(self):
         """Convert to expected sparse types"""
         vals = {(0, 0): 5, (0, 1): 6, (1, 0): 7, (1, 1): 8}
-        obs = Table._to_sparse(vals)
+        obs = _to_sparse(vals, (2, 2))
         exp = lil_matrix((2, 2))
         exp[(0, 0)] = 5
         exp[(0, 1)] = 6
@@ -4609,14 +4490,14 @@ class SupportTests2(TestCase):
         exp = lil_matrix((11, 9))
         exp[(0, 1)] = 5
         exp[(10, 8)] = -1.23
-        obs = Table._to_sparse(input)
+        obs = _to_sparse(input, (11, 9))
         self.assertEqual((obs != exp).sum(), 0)
 
         # test transpose
         exp = lil_matrix((9, 11))
         exp[(1, 0)] = 5
         exp[(8, 10)] = -1.23
-        obs = Table._to_sparse(input_transpose)
+        obs = _to_sparse(input_transpose, (9, 11))
         self.assertEqual((obs != exp).sum(), 0)
 
         # passing a list of dicts, transpose
@@ -4627,8 +4508,8 @@ class SupportTests2(TestCase):
         exp[(0, 1)] = 8.0
         exp[(1, 1)] = 9.0
         exp[(2, 1)] = 10.0
-        obs = Table._to_sparse([{(0, 0): 5, (1, 0): 6, (2, 0): 7},
-                                {(0, 1): 8, (1, 1): 9, (2, 1): 10}])
+        obs = _to_sparse([{(0, 0): 5, (1, 0): 6, (2, 0): 7},
+                          {(0, 1): 8, (1, 1): 9, (2, 1): 10}])
         self.assertEqual((obs != exp).sum(), 0)
 
         # passing a list of lil_matrix
@@ -4647,12 +4528,12 @@ class SupportTests2(TestCase):
         row2[(0, 0)] = 8
         row2[(0, 1)] = 9
         row2[(0, 2)] = 10
-        obs = Table._to_sparse([row1, row2])
+        obs = _to_sparse([row1, row2])
         self.assertEqual((obs != exp).sum(), 0)
 
         # test empty set
         exp = lil_matrix((0, 0))
-        obs = Table._to_sparse([])
+        obs = _to_sparse([])
         self.assertEqual((obs != exp).sum(), 0)
 
     def test_list_nparray_to_sparse(self):
@@ -4663,7 +4544,7 @@ class SupportTests2(TestCase):
         exp[(0, 2)] = 1
         exp[(1, 0)] = 1
         exp[(1, 3)] = 1
-        obs = list_nparray_to_sparse(ins)
+        obs = _to_sparse(ins)
         self.assertEqual((obs != exp).sum(), 0)
 
     def test_list_sparse_to_sparse(self):
@@ -4678,7 +4559,7 @@ class SupportTests2(TestCase):
         exp[0, 1] = 10
         exp[1, 2] = 1
         exp[1, 3] = 2
-        obs = list_sparse_to_sparse(ins)
+        obs = _to_sparse(ins)
         self.assertEqual((obs != exp).sum(), 0)
 
 

@@ -10,9 +10,8 @@ on:
 
 env:
   latest_python: "3.14"
-  supported_pythons: '["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]'
-  miniforge_version: "23.11.0-0"
-  miniforge_variant: "Mambaforge"
+  supported_pythons: '["3.11", "3.12", "3.13", "3.14"]'
+  miniforge_version: "latest"
 
 jobs:
   conf:
@@ -40,7 +39,6 @@ jobs:
           auto-update-conda: true
           python-version: ${{ env.latest_python }}
           miniforge-version: ${{ env.miniforge_version }}
-          miniforge-variant: ${{ env.miniforge_variant }}
           environment-file: ci/conda_host_env.yml
       - name: Install dependencies
         shell: bash -l {0}
@@ -62,7 +60,6 @@ jobs:
           auto-update-conda: true
           python-version: ${{ env.latest_python }}
           miniforge-version: ${{ env.miniforge_version }}
-          miniforge-variant: ${{ env.miniforge_variant }}
           environment-file: ci/conda_host_env.yml
       - name: Install dependencies
         shell: bash -l {0}
@@ -91,7 +88,6 @@ jobs:
           auto-update-conda: true
           python-version: ${{ matrix.python_version }}
           miniforge-version: ${{ env.miniforge_version }}
-          miniforge-variant: ${{ env.miniforge_variant }}
           environment-file: ci/conda_host_env.yml
       - name: Install dependencies (conda)
         if: ${{ matrix.use_conda }}
@@ -104,8 +100,38 @@ jobs:
         if: ${{ !matrix.use_conda }}
         shell: bash -l {0}
         run: |
-          pip install -e .
+          pip install -e .[test]
           conda list
       - name: Run unit tests
         shell: bash -l {0}
         run: make test
+
+  test-minimal:
+    # h5py, scipy and pandas are optional, and so must not be needed
+    name: Test without optional dependencies
+    needs: ["conf", "lint"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ needs.conf.outputs.latest_python }}
+      - name: Install
+        run: pip install -e . pytest
+      - name: Run unit tests
+        run: pytest biom/tests/test_matrix.py biom/tests/test_optional.py
+
+  test-lowest:
+    # the lower bounds in pyproject.toml are only true if they are tested
+    name: Test the lowest supported dependencies
+    needs: ["conf", "lint"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: |
+          uv venv --python 3.11
+          uv pip install --resolution lowest-direct -e .[test]
+      - name: Run unit tests
+        run: uv run --no-sync pytest

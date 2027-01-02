@@ -19,8 +19,10 @@ $ conda install -c conda-forge biom-format
 Alternatively, you can install the latest version through [PyPI](https://pypi.org/):
 
 ```
-$ pip install biom-format
+$ pip install "biom-format[all]"
 ```
+
+`[all]` adds the optional dependencies: h5py (metadata in BIOM files), scipy (`Table.matrix_data`), pandas and anndata.
 
 Getting help
 ------------

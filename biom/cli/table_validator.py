@@ -9,7 +9,6 @@
 
 import json
 import sys
-import h5py
 from datetime import datetime
 from operator import and_
 from functools import reduce
@@ -18,7 +17,7 @@ import click
 import numpy as np
 
 from biom.cli import cli
-from biom.util import biom_open, is_hdf5_file
+from biom.util import biom_open, is_h5py_group, is_hdf5_file
 
 
 @cli.command(name='validate-table')
@@ -107,7 +106,7 @@ class TableValidator:
             else:
                 kwargs['table'] = f
 
-                if not isinstance(f, h5py.File):
+                if not is_h5py_group(f):
                     print("Attempting to validate an HDF5 BIOM table, but the "
                           "table does not appear to be in HDF5 format!")
                     sys.exit(1)

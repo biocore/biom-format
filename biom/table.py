@@ -171,28 +171,26 @@ Bacteria; Bacteroidetes   1.0 1.0 0.0 1.0
 # The full license is in the file COPYING.txt, distributed with this software.
 # -----------------------------------------------------------------------------
 
-import numpy as np
+import json
 from copy import deepcopy
 from datetime import datetime
-from json import dumps as _json_dumps, JSONEncoder
-from functools import reduce, partial
-from operator import itemgetter
+from functools import reduce
+from itertools import compress
 from collections import defaultdict
 from collections.abc import Hashable, Iterable
-from numpy import ndarray, asarray, zeros, newaxis
-from scipy.sparse import (coo_matrix, csc_matrix, csr_matrix, isspmatrix,
-                          vstack, hstack, dok_matrix)
-import re
+
+import numpy as np
+from numpy import asarray, zeros
+
+from biom._matrix import Coo, coo_from_input
+from biom._sampling import subsample_vectors
 from biom.exception import (TableException, UnknownAxisError, UnknownIDError,
                             DisjointIDError)
 from biom.util import (get_biom_format_version_string,
-                       get_biom_format_url_string, flatten, natsort,
-                       prefer_self, index_list, H5PY_VLEN_STR,
-                       __format_version__)
+                       get_biom_format_url_string, natsort, import_optional,
+                       is_h5py_group, prefer_self, index_list, H5PY_VLEN_STR,
+                       warn_deprecated_format, __format_version__)
 from biom.err import errcheck
-from ._filter import _filter
-from ._transform import _transform
-from ._subsample import subsample
 
 
 __author__ = "Daniel McDonald"
@@ -207,13 +205,13 @@ __maintainer__ = "Daniel McDonald"
 __email__ = "daniel.mcdonald@colorado.edu"
 
 
-MATRIX_ELEMENT_TYPE = {'int': int, 'float': float, 'unicode': str,
-                       'int': int, 'float': float, 'unicode': str}
+# the metadata categories which are lists of strings in an HDF5 file
+_LIST_CATEGORIES = ('taxonomy', 'Taxonomy', 'KEGG_Pathways', 'collapsed_ids')
 
 
 # NpEncoder from:
 # https://stackoverflow.com/a/57915246/19741
-class NpEncoder(JSONEncoder):
+class NpEncoder(json.JSONEncoder):
     def default(self, obj):
         if isinstance(obj, np.integer):
             return int(obj)
@@ -221,10 +219,98 @@ class NpEncoder(JSONEncoder):
             return float(obj)
         if isinstance(obj, np.ndarray):
             return obj.tolist()
-        return super(NpEncoder, self).default(obj)
+        return super().default(obj)
 
 
-dumps = partial(_json_dumps, cls=NpEncoder)
+class _Metadata(dict):
+    """The metadata of an ID, which is None for anything unknown
+
+    These are read-only, as a change would bypass the table they belong to.
+    """
+    def __missing__(self, key):
+        return None
+
+    def _read_only(self, *args, **kwargs):
+        raise TypeError("The metadata of a Table can't be changed in place. "
+                        "Use Table.add_metadata or Table.del_metadata.")
+
+    __setitem__ = __delitem__ = __ior__ = _read_only
+    update = setdefault = pop = popitem = clear = _read_only
+
+    def copy(self):
+        return defaultdict(lambda: None, self)
+
+    def __reduce__(self):  # the default sets the items one by one
+        return _Metadata, (dict(self),)
+
+
+def _cast_metadata(md):
+    """Represent the metadata of an axis, as None if there isn't any"""
+    if md is None or not any(md):
+        return None
+    for item in md:
+        if item is not None and not isinstance(item, dict):
+            raise TableException("Unable to cast metadata: %s" % repr(item))
+    return tuple(item if type(item) is _Metadata else _Metadata(item or {})
+                 for item in md)
+
+
+def _copy_metadata(md):
+    """As deepcopy, which is slow for what metadata nearly always consists of
+    """
+    def copy_value(value):
+        if type(value) is str:
+            return value
+        if type(value) is list and all(type(v) is str for v in value):
+            return value.copy()
+        return deepcopy(value)
+
+    if md is None:
+        return None
+    return [_Metadata({k: copy_value(v) for k, v in m.items()}) for m in md]
+
+
+def _add_tables(tables, observation_ids, sample_ids):
+    """Sum the matrices of tables over the given IDs, dropping any others"""
+    def positions(table, axis, index):
+        return np.array([index.get(i, -1)
+                         for i in table.ids(axis=axis).tolist()], dtype=int)
+
+    obs_index = index_list(np.asarray(observation_ids).tolist())
+    samp_index = index_list(np.asarray(sample_ids).tolist())
+    rows, cols, vals = [], [], []
+    for table in tables:
+        row = positions(table, 'observation', obs_index)[table._coo.row]
+        col = positions(table, 'sample', samp_index)[table._coo.col]
+        keep = (row >= 0) & (col >= 0)
+        rows.append(row[keep])
+        cols.append(col[keep])
+        vals.append(table._coo.val[keep])
+    return Coo.from_triplets(np.concatenate(rows), np.concatenate(cols),
+                             np.concatenate(vals),
+                             (len(obs_index), len(samp_index)))
+
+
+def _read_hdf5_vectors(matrix, positions, shape, axis_num):
+    """Read some of the vectors of a compressed matrix in an HDF5 file"""
+    indptr = matrix['indptr'][:]
+    bounds = [(indptr[i], indptr[i + 1]) for i in positions]
+    sizes = [end - start for start, end in bounds]
+
+    def read(dset):
+        return np.concatenate([dset[:0], *(dset[s:e] for s, e in bounds)])
+
+    return Coo.from_compressed(np.cumsum([0, *sizes]),
+                               read(matrix['indices']), read(matrix['data']),
+                               shape, axis_num)
+
+
+def _is_float(value):
+    try:
+        float(value)
+        return True
+    except ValueError:
+        return False
 
 
 def _identify_bad_value(dtype, fields):
@@ -479,66 +565,26 @@ class Table:
         self.generated_by = generated_by
         self.format_version = __format_version__
 
-        if not isspmatrix(data):
-            shape = (len(observation_ids), len(sample_ids))
-            input_is_dense = kwargs.get('input_is_dense', False)
-            self._data = Table._to_sparse(data, input_is_dense=input_is_dense,
-                                          shape=shape)
-        else:
-            self._data = data.tocsr()
-
-        self._data = self._data.astype(float)
+        if not isinstance(data, Coo):
+            data = coo_from_input(data, (len(observation_ids),
+                                         len(sample_ids)),
+                                  kwargs.get('input_is_dense', False))
+        self._coo = data
 
         self._sample_ids = np.asarray(sample_ids)
         self._observation_ids = np.asarray(observation_ids)
 
-        if sample_metadata is not None:
-            # not m will evaluate True if the object tested is None or
-            # an empty dict, etc.
-            if {not m for m in sample_metadata} == {True, }:
-                self._sample_metadata = None
-            else:
-                self._sample_metadata = tuple(sample_metadata)
-        else:
-            self._sample_metadata = None
+        # {id: position}, built when they are first needed
+        self._sample_index = sample_index
+        self._obs_index = observation_index
 
-        if observation_metadata is not None:
-            # not m will evaluate True if the object tested is None or
-            # an empty dict, etc.
-            if {not m for m in observation_metadata} == {True, }:
-                self._observation_metadata = None
-            else:
-                self._observation_metadata = tuple(observation_metadata)
-        else:
-            self._observation_metadata = None
-
-        self._sample_group_metadata = sample_group_metadata
-        self._observation_group_metadata = observation_group_metadata
+        self._sample_metadata = _cast_metadata(sample_metadata)
+        self._observation_metadata = _cast_metadata(observation_metadata)
+        self._sample_group_metadata = sample_group_metadata or None
+        self._observation_group_metadata = observation_group_metadata or None
 
         if validate:
             errcheck(self)
-
-        # These will be set by _index_ids()
-        self._sample_index = None
-        self._obs_index = None
-
-        self._cast_metadata()
-        self._index_ids(observation_index, sample_index)
-
-    def _index_ids(self, observation_index, sample_index):
-        """Sets lookups {id:index in _data}.
-
-        Should only be called in constructor as this modifies state.
-        """
-        if sample_index is None:
-            self._sample_index = index_list(self._sample_ids)
-        else:
-            self._sample_index = sample_index
-
-        if observation_index is None:
-            self._obs_index = index_list(self._observation_ids)
-        else:
-            self._obs_index = observation_index
 
     def _index(self, axis='sample'):
         """Return the index lookups of the given axis
@@ -559,160 +605,40 @@ class Table:
             If provided an unrecognized axis.
         """
         if axis == 'sample':
+            if self._sample_index is None:
+                self._sample_index = index_list(self._sample_ids.tolist())
             return self._sample_index
         elif axis == 'observation':
+            if self._obs_index is None:
+                self._obs_index = index_list(self._observation_ids.tolist())
             return self._obs_index
         else:
             raise UnknownAxisError(axis)
 
-    def _conv_to_self_type(self, vals, transpose=False, dtype=None):
-        """For converting vectors to a compatible self type"""
-        if dtype is None:
-            dtype = self.dtype
-
-        if isspmatrix(vals):
-            return vals
-        else:
-            return Table._to_sparse(vals, transpose, dtype)
-
-    @staticmethod
-    def _to_dense(vec):
-        """Converts a row/col vector to a dense numpy array.
-
-        Always returns a 1-D row vector for consistency with numpy iteration
-        over arrays.
-        """
-        dense_vec = vec.toarray()
-
-        if vec.shape == (1, 1):
-            # Handle the special case where we only have a single element, but
-            # we don't want to return a numpy scalar / 0-d array. We still want
-            # to return a vector of length 1.
-            return dense_vec.reshape(1)
-        else:
-            return np.squeeze(dense_vec)
-
-    @staticmethod
-    def _to_sparse(values, transpose=False, dtype=float, input_is_dense=False,
-                   shape=None):
-        """Try to return a populated scipy.sparse matrix.
-
-        NOTE: assumes the max value observed in row and col defines the size of
-        the matrix.
-        """
-        # if it is a vector
-        if isinstance(values, ndarray) and len(values.shape) == 1:
-            if transpose:
-                mat = nparray_to_sparse(values[:, newaxis], dtype)
-            else:
-                mat = nparray_to_sparse(values, dtype)
-            return mat
-        if isinstance(values, ndarray):
-            if transpose:
-                mat = nparray_to_sparse(values.T, dtype)
-            else:
-                mat = nparray_to_sparse(values, dtype)
-            return mat
-        # the empty list
-        elif isinstance(values, list) and len(values) == 0:
-            return coo_matrix((0, 0))
-        # list of np vectors
-        elif isinstance(values, list) and isinstance(values[0], ndarray):
-            mat = list_nparray_to_sparse(values, dtype)
-            if transpose:
-                mat = mat.T
-            return mat
-        # list of dicts, each representing a row in row order
-        elif isinstance(values, list) and isinstance(values[0], dict):
-            mat = list_dict_to_sparse(values, dtype)
-            if transpose:
-                mat = mat.T
-            return mat
-        # list of scipy.sparse matrices, each representing a row in row order
-        elif isinstance(values, list) and isspmatrix(values[0]):
-            mat = list_sparse_to_sparse(values, dtype)
-            if transpose:
-                mat = mat.T
-            return mat
-        elif isinstance(values, dict):
-            mat = dict_to_sparse(values, dtype, shape)
-            if transpose:
-                mat = mat.T
-            return mat
-        elif isinstance(values, list) and isinstance(values[0], list):
-            if input_is_dense:
-                d = coo_matrix(values)
-                mat = coo_arrays_to_sparse((d.data, (d.row, d.col)),
-                                           dtype=dtype, shape=shape)
-            else:
-                mat = list_list_to_sparse(values, dtype, shape=shape)
-            return mat
-        elif isspmatrix(values):
-            mat = values
-            if transpose:
-                mat = mat.transpose()
-            return mat
-        else:
-            raise TableException("Unknown input type")
-
-    def _cast_metadata(self):
-        """Casts all metadata to defaultdict to support default values.
-
-        Should be called after any modifications to sample/observation
-        metadata.
-        """
-        def cast_metadata(md):
-            """Do the actual casting"""
-            default_md = []
-            # if we have a list of [None], set to None
-            if md is not None:
-                if md.count(None) == len(md):
-                    return None
-            if md is not None:
-                for item in md:
-                    d = defaultdict(lambda: None)
-
-                    if isinstance(item, dict):
-                        d.update(item)
-                    elif item is None:
-                        pass
-                    else:
-                        raise TableException("Unable to cast metadata: %s" %
-                                             repr(item))
-                    default_md.append(d)
-                return tuple(default_md)
-            return md
-
-        self._sample_metadata = cast_metadata(self._sample_metadata)
-        self._observation_metadata = cast_metadata(self._observation_metadata)
-
-        self._sample_group_metadata = (
-            self._sample_group_metadata
-            if self._sample_group_metadata else None)
-        self._observation_group_metadata = (
-            self._observation_group_metadata
-            if self._observation_group_metadata else None)
-
     @property
     def shape(self):
         """The shape of the underlying contingency matrix"""
-        return self._data.shape
+        return self._coo.shape
 
     @property
     def dtype(self):
         """The type of the objects in the underlying contingency matrix"""
-        return self._data.dtype
+        return self._coo.val.dtype
 
     @property
     def nnz(self):
         """Number of non-zero elements of the underlying contingency matrix"""
-        self._data.eliminate_zeros()
-        return self._data.nnz
+        return self._coo.nnz
 
     @property
     def matrix_data(self):
         """The sparse matrix object"""
-        return self._data
+        sparse = import_optional('scipy.sparse', 'Table.matrix_data')
+        # these arrays are read-only, so this can't be edited in place
+        indptr, indices, data = self._coo.compressed(0)
+        csr = sparse.csr_matrix((data, indices, indptr), shape=self.shape)
+        csr.has_canonical_format = True  # saves scipy from checking
+        return csr
 
     def length(self, axis='sample'):
         """Return the length of an axis
@@ -807,33 +733,14 @@ class Table:
         else:
             raise UnknownAxisError("%s is not recognized" % axis)
 
-        if keys is None:
-            if axis == 'whole':
-                self._sample_metadata = None
-                self._observation_metadata = None
-            elif axis == 'sample':
-                self._sample_metadata = None
-            else:
-                self._observation_metadata = None
-            return
-
         for ax in axes:
-            if self.metadata(axis=ax) is None:
-                continue
-
-            for i, md in zip(self.ids(axis=ax), self.metadata(axis=ax)):
-                for k in keys:
-                    if k in md:
-                        del md[k]
-
-            # for consistency with init on absence of metadata
-            empties = {True if not md else False
-                       for md in self.metadata(axis=ax)}
-            if empties == {True, }:
-                if ax == 'sample':
-                    self._sample_metadata = None
-                else:
-                    self._observation_metadata = None
+            md = self.metadata(axis=ax)
+            if keys is None or md is None:
+                md = None
+            else:
+                md = [{k: v for k, v in m.items() if k not in keys}
+                      for m in md]
+            self._set_metadata(md, ax)
 
     def add_metadata(self, md, axis='sample'):
         """Take a dict of metadata and add it to an axis.
@@ -845,23 +752,14 @@ class Table:
         axis : {'sample', 'observation'}, optional
             The axis to operate on
         """
-        metadata = self.metadata(axis=axis)
-        if metadata is not None:
-            for id_, md_entry in md.items():
-                if self.exists(id_, axis=axis):
-                    idx = self.index(id_, axis=axis)
-                    metadata[idx].update(md_entry)
+        ids = self.ids(axis=axis)
+        current = self.metadata(axis=axis)
+        if current is None:
+            new = [md.get(id_) for id_ in ids]
         else:
-            ids = self.ids(axis=axis)
-            if axis == 'sample':
-                self._sample_metadata = tuple(
-                    md[id_] if id_ in md else None for id_ in ids)
-            elif axis == 'observation':
-                self._observation_metadata = tuple(
-                    md[id_] if id_ in md else None for id_ in ids)
-            else:
-                raise UnknownAxisError(axis)
-        self._cast_metadata()
+            new = [{**m, **(md.get(id_) or {})} for id_, m in
+                   zip(ids, current)]
+        self._set_metadata(new, axis)
 
     def __getitem__(self, args):
         """Handles row or column slices
@@ -907,7 +805,7 @@ class Table:
 
         try:
             row, col = args
-        except:  # noqa
+        except (TypeError, ValueError):
             raise IndexError("Must specify (row, col).")
 
         if isinstance(row, slice) and isinstance(col, slice):
@@ -924,10 +822,12 @@ class Table:
             else:
                 raise IndexError("Can only handle full : slices per axis.")
         else:
-            if self._data.getformat() == 'coo':
-                self._data = self._data.tocsr()
-
-            return self._data[row, col]
+            col = self._position(col, 1)
+            indices, data = self._entries(row, 0)
+            at = np.searchsorted(indices, col)
+            if at < len(indices) and indices[at] == col:
+                return data[at]
+            return self.dtype.type(0)
 
     def _get_row(self, row_idx):
         """Return the row at ``row_idx``.
@@ -943,8 +843,10 @@ class Table:
         expensive if done frequently.
 
         """
-        self._data = self._data.tocsr()
-        return self._data.getrow(row_idx)
+        indices, data = self._entries(row_idx, 0)
+        sparse = import_optional('scipy.sparse', 'A sparse vector')
+        return sparse.csr_matrix((data.copy(), indices.copy(),
+                                  [0, len(data)]), shape=(1, self.shape[1]))
 
     def _get_col(self, col_idx):
         """Return the column at ``col_idx``.
@@ -961,8 +863,10 @@ class Table:
         expensive if done frequently.
 
         """
-        self._data = self._data.tocsc()
-        return self._data.getcol(col_idx)
+        indices, data = self._entries(col_idx, 1)
+        sparse = import_optional('scipy.sparse', 'A sparse vector')
+        return sparse.csc_matrix((data.copy(), indices.copy(),
+                                  [0, len(data)]), shape=(self.shape[0], 1))
 
     def align_to_dataframe(self, metadata, axis='sample'):
         """ Aligns dataframe against biom table, only keeping common ids.
@@ -1172,21 +1076,8 @@ class Table:
         array([  1.,  46.])
         """
         if axis == 'whole':
-            axis = None
-        elif axis == 'sample':
-            axis = 0
-        elif axis == 'observation':
-            axis = 1
-        else:
-            raise UnknownAxisError(axis)
-
-        matrix_sum = np.squeeze(np.asarray(self._data.sum(axis=axis)))
-
-        # We only want to return a scalar if the whole matrix was summed.
-        if axis is not None and matrix_sum.shape == ():
-            matrix_sum = matrix_sum.reshape(1)
-
-        return matrix_sum
+            return np.asarray(self._coo.val.sum())
+        return self._coo.sum(self._axis_to_num(axis))
 
     def transpose(self):
         """Transpose the contingency table
@@ -1199,18 +1090,16 @@ class Table:
         Table
             Return a new table that is the transpose of caller table.
         """
-        sample_md_copy = deepcopy(self.metadata())
-        obs_md_copy = deepcopy(self.metadata(axis='observation'))
-
-        if self._data.getformat() == 'lil':
-            # lil's transpose method doesn't have the copy kwarg, but all of
-            # the others do.
-            self._data = self._data.tocsr()
-
-        # sample ids and observations are reversed becuase we trasposed
-        return self.__class__(self._data.transpose(copy=True),
-                              self.ids()[:], self.ids(axis='observation')[:],
-                              sample_md_copy, obs_md_copy, self.table_id)
+        return self.__class__(self._coo.transpose(),
+                              self.ids().copy(),
+                              self.ids(axis='observation').copy(),
+                              _copy_metadata(self.metadata()),
+                              _copy_metadata(self.metadata(
+                                  axis='observation')),
+                              self.table_id, self.type, self.create_date,
+                              self.generated_by,
+                              deepcopy(self.group_metadata()),
+                              deepcopy(self.group_metadata('observation')))
 
     def head(self, n=5, m=5):
         """Get the first n rows and m columns from self
@@ -1419,64 +1308,31 @@ class Table:
         >>> print(updated_table.ids(axis='sample'))
         ['s1.1' 's2.2' 's3.3']
         """
-        max_str_len = max([len(v) for v in id_map.values()])
-        if not strict:
-            ids = self.ids(axis=axis)
-            max_str_len = max(max_str_len, max([len(i) for i in ids]))
+        ids = self.ids(axis=axis)
+        if strict:
+            for old_id in ids:
+                if old_id not in id_map:
+                    raise TableException(
+                        "Mapping not provided for %s identifier: %s. If this "
+                        "identifier should not be updated, pass strict=False."
+                        % (axis, old_id))
 
-        str_dtype = 'U%d' % max_str_len
-        updated_ids = zeros(self.ids(axis=axis).size, dtype=str_dtype)
-        for idx, old_id in enumerate(self.ids(axis=axis)):
-            if strict and old_id not in id_map:
-                raise TableException(
-                    "Mapping not provided for %s identifier: %s. If this "
-                    "identifier should not be updated, pass strict=False."
-                    % (axis, old_id))
-
-            updated_ids[idx] = id_map.get(old_id, old_id)
+        updated_ids = np.array([id_map.get(old_id, old_id) for old_id in ids],
+                               dtype=str)
 
         # see issue #892, this protects against modifying inplace with bad
         # duplicate identifiers
-        if inplace:
-            if len(updated_ids) != len(set(updated_ids)):
-                raise TableException("Duplicate IDs observed")
+        if inplace and len(updated_ids) != len(set(updated_ids.tolist())):
+            raise TableException("Duplicate IDs observed")
 
-        # prepare the result object and update the ids along the specified
-        # axis
         result = self if inplace else self.copy()
-        if axis == 'sample':
-            result._sample_ids = updated_ids
-        else:
-            result._observation_ids = updated_ids
-
-        result._index_ids(None, None)
+        result._set_ids(updated_ids, axis)
 
         # check for errors (specifically, we want to ensure that duplicate
         # ids haven't been introduced)
         errcheck(result)
 
         return result
-
-    def _get_sparse_data(self, axis='sample'):
-        """Returns the internal data in the correct sparse representation
-
-        Parameters
-        ----------
-        axis : {'sample', 'observation'}, optional
-            Axis to search for `id`. Defaults to 'sample'
-
-        Returns
-        -------
-        sparse matrix
-            The data in csc (axis='sample') or csr (axis='observation')
-            representation
-        """
-        if axis == 'sample':
-            return self._data.tocsc()
-        elif axis == 'observation':
-            return self._data.tocsr()
-        else:
-            raise UnknownAxisError(axis)
 
     def metadata(self, id=None, axis='sample'):
         """Return the metadata of the identified sample/observation.
@@ -1629,7 +1485,7 @@ class Table:
 
         Default str output for a Table is just row/col ids and data values
         """
-        return self.delimited_self()
+        return '\n'.join(self._tsv_lines())
 
     def __repr__(self):
         """Returns a high-level summary of the table's properties
@@ -1713,66 +1569,13 @@ class Table:
             OTU1\t10\t2
             OTU2\t4\t8
         """
-        def to_utf8(i):
-            if isinstance(i, bytes):
-                return i.decode('utf8')
-            else:
-                return str(i)
-
-        if self.is_empty():
-            raise TableException("Cannot delimit self if I don't have data...")
-
-        samp_ids = delim.join([to_utf8(i) for i in self.ids()])
-        # 17 hrs of straight programming later...
-        if header_key is not None:
-            if header_value is None:
-                raise TableException(
-                    "You need to specify both header_key and header_value")
-
-        if header_value is not None:
-            if header_key is None:
-                raise TableException(
-                    "You need to specify both header_key and header_value")
-
-        if header_value:
-            output = [
-                '# Constructed from biom file',
-                f'{observation_column_name}{delim}{samp_ids}\t{header_value}'
-            ]
-        else:
-            output = ['# Constructed from biom file',
-                      f'{observation_column_name}{delim}{samp_ids}']
-
-        if direct_io is not None:
-            direct_io.writelines([i+"\n" for i in output])
-
-        obs_metadata = self.metadata(axis='observation')
-        iterable = self.ids(axis='observation')
-        end_line = '' if direct_io is None else '\n'
-
-        for obs_id, obs_values in zip(iterable,
-                                      self._iter_obs()):
-            str_obs_vals = delim.join(map(str, self._to_dense(obs_values)))
-            obs_id = to_utf8(obs_id)
-            if header_key and obs_metadata is not None:
-                md = obs_metadata[self._obs_index[obs_id]]
-                md_out = metadata_formatter(md.get(header_key, None))
-                output_row = '%s%s%s\t%s%s' % \
-                    (obs_id, delim, str_obs_vals, md_out, end_line)
-
-                if direct_io is None:
-                    output.append(output_row)
-                else:
-                    direct_io.write(output_row)
-            else:
-                output_row = '%s%s%s%s' % \
-                            (obs_id, delim, str_obs_vals, end_line)
-                if direct_io is None:
-                    output.append(output_row)
-                else:
-                    direct_io.write(output_row)
-
-        return '\n'.join(output)
+        warn_deprecated_format('TSV')
+        lines = self._tsv_lines(delim, header_key, header_value,
+                                metadata_formatter, observation_column_name)
+        if direct_io is None:
+            return '\n'.join(lines)
+        direct_io.writelines(line + '\n' for line in lines)
+        return ''
 
     def is_empty(self):
         """Check whether the table is empty
@@ -1790,19 +1593,6 @@ class Table:
     def __iter__(self):
         """See ``biom.table.Table.iter``"""
         return self.iter()
-
-    def _iter_samp(self):
-        """Return sample vectors of data matrix vectors"""
-        for c in range(self.shape[1]):
-            # this pulls out col vectors but need to convert to the expected
-            # row vector
-            colvec = self._get_col(c)
-            yield colvec.transpose(copy=True)
-
-    def _iter_obs(self):
-        """Return observation vectors of data matrix"""
-        for r in range(self.shape[0]):
-            yield self._get_row(r)
 
     def get_table_density(self):
         """Returns the fraction of nonzero elements in the table.
@@ -1836,62 +1626,14 @@ class Table:
             return "Observation metadata are not the same"
         if not np.array_equal(self.metadata(), other.metadata()):
             return "Sample metadata are not the same"
-        if not self._data_equality(other._data):
+        if not self._coo == other._coo:
             return "Data elements are not the same"
 
         return "Tables appear equal"
 
     def __eq__(self, other):
         """Equality is determined by the data matrix, metadata, and IDs"""
-        if not isinstance(other, self.__class__):
-            return False
-        if self.type != other.type:
-            return False
-        if not np.array_equal(self.ids(axis='observation'),
-                              other.ids(axis='observation')):
-            return False
-        if not np.array_equal(self.ids(), other.ids()):
-            return False
-        if not np.array_equal(self.metadata(axis='observation'),
-                              other.metadata(axis='observation')):
-            return False
-        if not np.array_equal(self.metadata(), other.metadata()):
-            return False
-        if not self._data_equality(other._data):
-            return False
-
-        return True
-
-    def _data_equality(self, other):
-        """Return ``True`` if both matrices are equal.
-
-        Matrices are equal iff the following items are equal:
-        - shape
-        - dtype
-        - size (nnz)
-        - matrix data (more expensive, so checked last)
-
-        The sparse format does not need to be the same between the two
-        matrices. ``self`` and ``other`` will be converted to csr format if
-        necessary before performing the final comparison.
-
-        """
-        if self._data.shape != other.shape:
-            return False
-
-        if self._data.dtype != other.dtype:
-            return False
-
-        if self._data.nnz != other.nnz:
-            return False
-
-        self._data = self._data.tocsr()
-        other = other.tocsr()
-
-        if (self._data != other).nnz > 0:
-            return False
-
-        return True
+        return self.descriptive_equality(other) == "Tables appear equal"
 
     def __ne__(self, other):
         return not (self == other)
@@ -1929,27 +1671,27 @@ class Table:
         Table.get_value_by_ids
 
         """
-        if axis == 'sample':
-            data = self[:, self.index(id, 'sample')]
-        elif axis == 'observation':
-            data = self[self.index(id, 'observation'), :]
-        else:
-            raise UnknownAxisError(axis)
-
+        position = self.index(id, axis)
         if dense:
-            return self._to_dense(data)
-        else:
-            return data
+            return self._dense_vector(position, self._axis_to_num(axis))
+        if axis == 'sample':
+            return self._get_col(position)
+        return self._get_row(position)
 
     def copy(self):
         """Returns a copy of the table"""
-        return self.__class__(self._data.copy(),
+        return self.__class__(self._coo,
                               self.ids(axis='observation').copy(),
                               self.ids().copy(),
-                              deepcopy(self.metadata(axis='observation')),
-                              deepcopy(self.metadata()),
-                              self.table_id,
-                              type=self.type)
+                              _copy_metadata(self.metadata(
+                                  axis='observation')),
+                              _copy_metadata(self.metadata()),
+                              self.table_id, self.type, self.create_date,
+                              self.generated_by,
+                              deepcopy(self.group_metadata('observation')),
+                              deepcopy(self.group_metadata()),
+                              observation_index=self._obs_index,
+                              sample_index=self._sample_index)
 
     def iter_data(self, dense=True, axis='sample'):
         """Yields axis values
@@ -1989,20 +1731,14 @@ class Table:
         >>> print(max_sample_count)
         57.0
         """
-        if axis == "sample":
-            for samp_v in self._iter_samp():
-                if dense:
-                    yield self._to_dense(samp_v)
-                else:
-                    yield samp_v
-        elif axis == "observation":
-            for obs_v in self._iter_obs():
-                if dense:
-                    yield self._to_dense(obs_v)
-                else:
-                    yield obs_v
-        else:
-            raise UnknownAxisError(axis)
+        axis_num = self._axis_to_num(axis)
+        for i in range(self.shape[axis_num]):
+            if dense:
+                yield self._dense_vector(i, axis_num)
+            elif axis == 'sample':
+                yield self._get_col(i).transpose()
+            else:
+                yield self._get_row(i)
 
     def iter(self, dense=True, axis='sample'):
         """Yields ``(value, id, metadata)``
@@ -2045,20 +1781,8 @@ class Table:
         46.0
         """
         ids = self.ids(axis=axis)
-        metadata = self.metadata(axis=axis)
-        if axis == 'sample':
-            iter_ = self._iter_samp()
-        elif axis == 'observation':
-            iter_ = self._iter_obs()
-        else:
-            raise UnknownAxisError(axis)
-
-        if metadata is None:
-            metadata = (None,) * len(ids)
-
-        iter_ = self.iter_data(axis=axis, dense=dense)
-
-        return zip(iter_, ids, metadata)
+        return zip(self.iter_data(axis=axis, dense=dense), ids,
+                   self._metadata_or_nones(axis))
 
     def iter_pairwise(self, dense=True, axis='sample', tri=True, diag=False):
         """Pairwise iteration over self
@@ -2115,11 +1839,8 @@ class Table:
         S3 S3
 
         """
-        metadata = self.metadata(axis=axis)
+        metadata = self._metadata_or_nones(axis)
         ids = self.ids(axis=axis)
-
-        if metadata is None:
-            metadata = (None,) * len(ids)
 
         ind = np.arange(len(ids))
         diag_v = 1 - diag  # for offseting tri_f, where a 0 includes the diag
@@ -2195,26 +1916,21 @@ class Table:
         O2	1.0	0.0	4.0
 
         """
-        fancy = np.array([self.index(i, axis=axis) for i in order], dtype=int)
-        metadata = self.metadata(axis=axis)
-        if metadata is not None:
-            metadata = np.array(metadata)[fancy]
+        positions = [self.index(i, axis=axis) for i in order]
+        coo = self._coo.regroup(self._axis_to_num(axis), positions,
+                                np.arange(len(positions)), len(positions))
+        md = self.metadata(axis=axis)
+        if md is not None:
+            md = [md[i] for i in positions]
 
         if axis == 'sample':
-            mat = self.matrix_data[:, fancy]
-            return self.__class__(mat,
-                                  self.ids(axis='observation')[:], order[:],
-                                  self.metadata(axis='observation'), metadata,
-                                  self.table_id, self.type)
-
-        elif axis == 'observation':
-            mat = self.matrix_data[fancy, :]
-            return self.__class__(mat,
-                                  order[:], self.ids()[:],
-                                  metadata, self.metadata(), self.table_id,
-                                  self.type)
-        else:
-            raise UnknownAxisError(axis)
+            return self.__class__(coo, self.ids(axis='observation')[:],
+                                  order[:], self.metadata(axis='observation'),
+                                  md, self.table_id, self.type,
+                                  observation_index=self._obs_index)
+        return self.__class__(coo, order[:], self.ids()[:], md,
+                              self.metadata(), self.table_id, self.type,
+                              sample_index=self._sample_index)
 
     def sort(self, sort_f=natsort, axis='sample'):
         """Return a table sorted along axis
@@ -2368,29 +2084,30 @@ class Table:
 
         """
         table = self if inplace else self.copy()
-
-        metadata = table.metadata(axis=axis)
         ids = table.ids(axis=axis)
-        index = self._index(axis=axis)
-        axis = table._axis_to_num(axis=axis)
-        arr = table._data
-        arr, ids, metadata = _filter(arr,
-                                     ids,
-                                     metadata,
-                                     index,
-                                     ids_to_keep,
-                                     axis,
-                                     invert=invert)
 
-        table._data = arr
-        if axis == 1:
-            table._sample_ids = ids
-            table._sample_metadata = metadata
-            table._index_ids(self._obs_index.copy(), None)
-        elif axis == 0:
-            table._observation_ids = ids
-            table._observation_metadata = metadata
-            table._index_ids(None, self._sample_index.copy())
+        if isinstance(ids_to_keep, Iterable):
+            index = table._index(axis=axis)
+            keep = np.zeros(len(ids), dtype=bool)
+            keep[np.array([index[i] for i in ids_to_keep], dtype=int)] = True
+        elif callable(ids_to_keep):
+            keep = np.array([bool(ids_to_keep(*args))
+                             for args in table.iter(axis=axis)], dtype=bool)
+        else:
+            raise TypeError("ids_to_keep must be an iterable or a function")
+
+        if invert:
+            keep = ~keep
+
+        md = table.metadata(axis=axis)
+        table._coo = table._coo.take(keep, table._axis_to_num(axis))
+        table._set_ids(ids[keep], axis)
+        if md is not None:
+            md = tuple(compress(md, keep))
+            if axis == 'sample':
+                table._sample_metadata = md
+            else:
+                table._observation_metadata = md
 
         errcheck(table)
 
@@ -2454,73 +2171,26 @@ class Table:
         O1  1.0
         O2  42.0
         """
-        # we are not checking for whether the IDs are or are not present as
-        # that introduces complexity of `strict`. Deferring that for now.
-        if isinstance(f, dict):
-            test = list(f.values())[0]
+        groups = self._group_positions(f, axis, ignore_none)
+        if not groups:
+            return
 
-            if isinstance(test, (list, tuple)):
-                # group -> [list, of, ids]
-                mapping = {}
-                for grp, ids in f.items():
-                    for id_ in ids:
-                        mapping[id_] = grp
-
-            elif isinstance(test, str):
-                # id_ -> grp
-                mapping = f
-
-            else:
-                raise ValueError(f"Unable to handle a type of `{type(test)}` "
-                                 "with mapping")
-
-            def part_f(i, m):
-                return mapping.get(i)
-        else:
-            part_f = f
-
-        partitions = {}
-        # conversion of vector types is not necessary, vectors are not
-        # being passed to an arbitrary function
-        for vals, id_, md in self.iter(dense=False, axis=axis):
-            part = part_f(id_, md)
-
-            if ignore_none and part is None:
-                continue
-
-            # try to make it hashable...
-            if not isinstance(part, Hashable):
-                part = tuple(part)
-
-            if part not in partitions:
-                partitions[part] = [[], [], []]
-
-            partitions[part][0].append(id_)
-            partitions[part][1].append(vals)
-            partitions[part][2].append(md)
-
-        md = self.metadata(axis=self._invert_axis(axis))
-
-        for part, (ids, values, metadata) in partitions.items():
+        ids = self.ids(axis=axis)
+        md = self._metadata_or_nones(axis)
+        parts = self._coo.split(self._axis_to_num(axis),
+                                list(groups.values()))
+        for (part, positions), coo in zip(groups.items(), parts):
+            part_ids = ids[positions]
+            part_md = [md[i] for i in positions]
             if axis == 'sample':
-                data = self._conv_to_self_type(values, transpose=True)
-                samp_ids = ids
-                samp_md = metadata
-                obs_ids = self.ids(axis='observation')[:]
-                obs_md = md[:] if md is not None else None
-                indices = {'observation_index': self._obs_index.copy()}
-
-            elif axis == 'observation':
-                data = self._conv_to_self_type(values, transpose=False)
-                obs_ids = ids
-                obs_md = metadata
-                samp_ids = self.ids()[:]
-                samp_md = md[:] if md is not None else None
-                indices = {'sample_index': self._sample_index.copy()}
-
-            tab = Table(data, obs_ids, samp_ids, obs_md, samp_md,
-                        self.table_id, type=self.type, validate=False,
-                        **indices)
+                tab = Table(coo, self.ids(axis='observation')[:], part_ids,
+                            self.metadata(axis='observation'), part_md,
+                            self.table_id, type=self.type, validate=False,
+                            observation_index=self._obs_index)
+            else:
+                tab = Table(coo, part_ids, self.ids()[:], part_md,
+                            self.metadata(), self.table_id, type=self.type,
+                            validate=False, sample_index=self._sample_index)
 
             if remove_empty:
                 tab.remove_empty(inplace=True)
@@ -2662,184 +2332,35 @@ class Table:
         p__b    5.0 6.0 7.0
         p__c    19.0    21.0    23.0
         """
-        collapsed_data = []
-        collapsed_ids = []
-
-        if include_collapsed_metadata:
-            collapsed_md = []
-        else:
-            collapsed_md = None
-
         if one_to_many_mode not in ['add', 'divide']:
             raise ValueError("Unrecognized one-to-many mode '%s'. Must be "
                              "either 'add' or 'divide'." % one_to_many_mode)
-
-        # transpose is only necessary in the one-to-one case
-        # new_data_shape is only necessary in the one-to-many case
-        # axis_update is only necessary in the one-to-many case
-        def axis_ids_md(t):
-            return (t.ids(axis=axis), t.metadata(axis=axis))
-
-        if axis == 'sample':
-            transpose = True
-
-            def axis_update(offaxis, onaxis):
-                return (offaxis, onaxis)
-
-        elif axis == 'observation':
-            transpose = False
-
-            def axis_update(offaxis, onaxis):
-                return (onaxis, offaxis)
-
-        else:
-            raise UnknownAxisError(axis)
+        if one_to_many and norm:
+            raise AttributeError(
+                "norm and one_to_many are not supported together")
 
         if one_to_many:
-            if norm:
-                raise AttributeError(
-                    "norm and one_to_many are not supported together")
-
-            # determine the collapsed pathway
-            # we drop all other associated metadata
-            new_md = {}
-            md_count = {}
-
-            for id_, md in zip(*axis_ids_md(self)):
-                md_iter = f(id_, md)
-                num_md = 0
-                while True:
-                    try:
-                        pathway, partition = next(md_iter)
-                    except IndexError:
-                        # if a pathway is incomplete
-                        if strict:
-                            # bail if strict
-                            err = "Incomplete pathway, ID: %s, metadata: %s" %\
-                                  (id_, md)
-                            raise IndexError(err)
-                        else:
-                            # otherwise ignore
-                            continue
-                    except StopIteration:
-                        break
-
-                    new_md[partition] = pathway
-                    num_md += 1
-
-                md_count[id_] = num_md
-
-            idx_lookup = {part: i for i, part in enumerate(sorted(new_md))}
-
-            # We need to store floats, not ints, as things won't always divide
-            # evenly.
-            dtype = np.float64 if one_to_many_mode == 'divide' else self.dtype
-
-            if axis == 'observation':
-                new_data = dok_matrix((len(self.ids(axis='sample')),
-                                       len(new_md)),
-                                      dtype=dtype)
-            else:
-                new_data = dok_matrix((len(self.ids(axis='observation')),
-                                       len(new_md)), dtype=dtype)
-
-            # for each vector
-            # for each bin in the metadata
-            # for each partition associated with the vector
-            for vals, id_, md in self.iter(axis=axis, dense=False):
-                md_iter = f(id_, md)
-
-                while True:
-                    try:
-                        pathway, part = next(md_iter)
-                    except IndexError:
-                        # if a pathway is incomplete
-                        if strict:
-                            # bail if strict, should never get here...
-                            err = "Incomplete pathway, ID: %s, metadata: %s" %\
-                                  (id_, md)
-                            raise IndexError(err)
-                        else:
-                            # otherwise ignore
-                            continue
-                    except StopIteration:
-                        break
-
-                    # TODO: refactor Table.collapse(..., one_to_many=True) so
-                    # writes into new_data are performed without regard to
-                    # the requested axis, and perform a single transpose at the
-                    # end. Right now we incur many calls to `axis_update` which
-                    # could be avoided. However, this refactor is likely
-                    # complex to do correctly, so punting for now as we don't
-                    # yet have data showing this is a real world performance
-                    # concern.
-                    column = idx_lookup[part]
-                    if one_to_many_mode == 'add':
-                        for vidx, v in zip(vals.indices, vals.data):
-                            new_data[vidx, column] += v
-                    else:
-                        dv = md_count[id_]
-                        tmp = vals / dv
-                        for vidx, v in zip(tmp.indices, tmp.data):
-                            new_data[vidx, column] += v
-
-            if include_collapsed_metadata:
-                # reassociate pathway information
-                for k, i in sorted(idx_lookup.items(), key=itemgetter(1)):
-                    collapsed_md.append({one_to_many_md_key: new_md[k]})
-
-            # get the new sample IDs
-            collapsed_ids = [k for k, i in sorted(idx_lookup.items(),
-                                                  key=itemgetter(1))]
-
-            # convert back to self type
-            if axis == 'observation':
-                new_data = csr_matrix(new_data.T)
-            else:
-                new_data = csc_matrix(new_data)
-
-            data = self._conv_to_self_type(new_data)
+            collapsed_ids, coo, collapsed_md = self._collapse_one_to_many(
+                f, one_to_many_mode == 'divide', one_to_many_md_key, strict,
+                axis)
         else:
-            if collapse_f is None:
-                def collapse_f(t, axis):
-                    return t.sum(axis)
+            collapsed_ids, coo, collapsed_md = self._collapse_one_to_one(
+                f, collapse_f, norm, min_group_size, axis)
 
-            for part, table in self.partition(f, axis=axis):
-                axis_ids, axis_md = axis_ids_md(table)
-
-                if len(axis_ids) < min_group_size:
-                    continue
-
-                redux_data = collapse_f(table, self._invert_axis(axis))
-                if norm:
-                    redux_data /= len(axis_ids)
-
-                collapsed_data.append(self._conv_to_self_type(redux_data))
-                collapsed_ids.append(part)
-
-                if include_collapsed_metadata:
-                    # retain metadata but store by original id
-                    collapsed_md.append({'collapsed_ids': axis_ids.tolist()})
-
-            data = self._conv_to_self_type(collapsed_data, transpose=transpose)
+        if not include_collapsed_metadata:
+            collapsed_md = None
 
         # if the table is empty
         errcheck(self, 'empty')
 
-        md = self.metadata(axis=self._invert_axis(axis))
         if axis == 'sample':
-            sample_ids = collapsed_ids
-            sample_md = collapsed_md
-            obs_ids = self.ids(axis='observation')[:]
-            obs_md = md if md is not None else None
-        else:
-            sample_ids = self.ids()[:]
-            obs_ids = collapsed_ids
-            obs_md = collapsed_md
-            sample_md = md if md is not None else None
-
-        return Table(data, obs_ids, sample_ids, obs_md, sample_md,
-                     self.table_id, type=self.type)
+            return Table(coo, self.ids(axis='observation')[:], collapsed_ids,
+                         self.metadata(axis='observation'), collapsed_md,
+                         self.table_id, type=self.type,
+                         observation_index=self._obs_index)
+        return Table(coo, collapsed_ids, self.ids()[:], collapsed_md,
+                     self.metadata(), self.table_id, type=self.type,
+                     sample_index=self._sample_index)
 
     def _invert_axis(self, axis):
         """Invert an axis"""
@@ -2848,7 +2369,7 @@ class Table:
         elif axis == 'observation':
             return 'sample'
         else:
-            return UnknownAxisError(axis)
+            raise UnknownAxisError(axis)
 
     def _axis_to_num(self, axis):
         """Convert str axis to numerical axis"""
@@ -2858,6 +2379,176 @@ class Table:
             return 0
         else:
             raise UnknownAxisError(axis)
+
+    def _set_ids(self, ids, axis):
+        if axis == 'sample':
+            self._sample_ids, self._sample_index = ids, None
+        else:
+            self._observation_ids, self._obs_index = ids, None
+
+    def _set_metadata(self, md, axis):
+        if axis == 'sample':
+            self._sample_metadata = _cast_metadata(md)
+        else:
+            self._observation_metadata = _cast_metadata(md)
+
+    def _metadata_or_nones(self, axis):
+        """The metadata of every ID on an axis, None for those without"""
+        md = self.metadata(axis=axis)
+        return (None,) * len(self.ids(axis=axis)) if md is None else md
+
+    def _position(self, idx, axis_num):
+        """Check a position on an axis, resolving negative ones"""
+        size = self.shape[axis_num]
+        if not -size <= idx < size:
+            raise IndexError("index (%d) out of range" % idx)
+        return idx % size
+
+    def _entries(self, idx, axis_num):
+        """The positions and values of the nonzero entries of a vector"""
+        idx = self._position(idx, axis_num)
+        indptr, indices, data = self._coo.compressed(axis_num)
+        entries = slice(indptr[idx], indptr[idx + 1])
+        return indices[entries], data[entries]
+
+    def _dense_vector(self, idx, axis_num):
+        indices, data = self._entries(idx, axis_num)
+        vec = zeros(self.shape[1 - axis_num], dtype=self.dtype)
+        vec[indices] = data
+        return vec
+
+    def _nonzero_extreme(self, ufunc, axis):
+        """The min or max of nonzero values, which is 0 if there are none"""
+        if axis == 'whole':
+            return ufunc.reduce(self._coo.val) if self.nnz else 0.
+
+        axis_num = self._axis_to_num(axis)
+        indptr, _, data = self._coo.compressed(axis_num)
+        result = zeros(self.shape[axis_num], dtype=self.dtype)
+        has_data = self._coo.counts(axis_num) > 0
+        if has_data.any():
+            result[has_data] = ufunc.reduceat(data, indptr[:-1][has_data])
+        return result
+
+    def _group_positions(self, f, axis, ignore_none=False):
+        """{f(id, metadata): positions}, in the order they're first seen
+
+        f can also be a dict, of {id: group} or {group: [id]}
+        """
+        if isinstance(f, dict):
+            # we are not checking for whether the IDs are or are not present as
+            # that introduces complexity of `strict`. Deferring that for now.
+            test = list(f.values())[0]
+            if isinstance(test, (list, tuple)):
+                mapping = {id_: grp for grp, ids in f.items() for id_ in ids}
+            elif isinstance(test, str):
+                mapping = f
+            else:
+                raise ValueError(f"Unable to handle a type of `{type(test)}` "
+                                 "with mapping")
+
+            def f(i, m):
+                return mapping.get(i)
+
+        groups = {}
+        for i, (id_, md) in enumerate(zip(self.ids(axis=axis),
+                                          self._metadata_or_nones(axis))):
+            part = f(id_, md)
+
+            if ignore_none and part is None:
+                continue
+
+            # try to make it hashable...
+            if not isinstance(part, Hashable):
+                part = tuple(part)
+
+            groups.setdefault(part, []).append(i)
+        return groups
+
+    def _collapse_one_to_one(self, f, collapse_f, norm, min_group_size, axis):
+        """The IDs, matrix and metadata from collapsing into partitions"""
+        axis_num = self._axis_to_num(axis)
+        groups = {part: positions for part, positions in
+                  self._group_positions(f, axis).items()
+                  if len(positions) >= min_group_size}
+        ids = self.ids(axis=axis)
+        md = [{'collapsed_ids': ids[positions].tolist()}
+              for positions in groups.values()]
+        if not groups:
+            return [], self._coo.regroup(axis_num, [], [], 0), md
+
+        positions = np.concatenate(list(groups.values()))
+        sizes = np.array([len(g) for g in groups.values()])
+        labels = np.repeat(np.arange(len(groups)), sizes)
+        if collapse_f is None:
+            coo = self._coo.regroup(axis_num, positions, labels, len(groups))
+        else:
+            invaxis = self._invert_axis(axis)
+            kept = self.filter(ids[positions], axis=axis, inplace=False)
+            vectors = [np.asarray(collapse_f(table, invaxis)).ravel()
+                       for _, table in kept.partition(f, axis=axis)]
+            coo = Coo.from_dense(np.array(vectors))
+            if axis == 'sample':
+                coo = coo.transpose()
+        if norm:
+            coo = coo.with_values(coo.val / sizes[coo.index(axis_num)])
+        return list(groups), coo, md
+
+    def _collapse_one_to_many(self, f, divide, md_key, strict, axis):
+        """The IDs, matrix and metadata from collapsing into pathways"""
+        source, target, divisor = [], [], []
+        pathways = {}
+        for i, (id_, md) in enumerate(zip(self.ids(axis=axis),
+                                          self._metadata_or_nones(axis))):
+            found = []
+            md_iter = f(id_, md)
+            while True:
+                try:
+                    pathway, partition = next(md_iter)
+                except IndexError:
+                    # if a pathway is incomplete
+                    if strict:
+                        raise IndexError("Incomplete pathway, ID: %s, "
+                                         "metadata: %s" % (id_, md))
+                    continue
+                except StopIteration:
+                    break
+                pathways[partition] = pathway
+                found.append(partition)
+            source.extend([i] * len(found))
+            target.extend(found)
+            divisor.extend([len(found)] * len(found))
+
+        ids = sorted(pathways)
+        index = index_list(ids)
+        coo = self._coo.regroup(self._axis_to_num(axis), source,
+                                [index[part] for part in target], len(ids),
+                                divisor if divide else None)
+        return ids, coo, [{md_key: pathways[i]} for i in ids]
+
+    def _tsv_lines(self, delim='\t', header_key=None, header_value=None,
+                   metadata_formatter=str, observation_column_name='#OTU ID'):
+        """The lines of the table in the classic format. See to_tsv"""
+        if self.is_empty():
+            raise TableException("Cannot delimit self if I don't have data...")
+        if (header_key is None) != (header_value is None):
+            raise TableException(
+                "You need to specify both header_key and header_value")
+
+        header = delim.join([observation_column_name,
+                             *(str(general_parser(i)) for i in self.ids())])
+        yield '# Constructed from biom file'
+        yield f'{header}\t{header_value}' if header_value else header
+
+        obs_metadata = self.metadata(axis='observation')
+        for i, obs_id in enumerate(self.ids(axis='observation')):
+            values = self._dense_vector(i, 0).tolist()
+            line = delim.join([str(general_parser(obs_id)),
+                               *map(str, values)])
+            if header_key and obs_metadata is not None:
+                md = obs_metadata[i].get(header_key)
+                line += f'\t{metadata_formatter(md)}'
+            yield line
 
     def min(self, axis='sample'):
         """Get the minimum nonzero value over an axis
@@ -2883,21 +2574,7 @@ class Table:
         [ 3.  1.  2.]
 
         """
-        if axis not in ['sample', 'observation', 'whole']:
-            raise UnknownAxisError(axis)
-
-        if axis == 'whole':
-            min_val = np.inf
-            for data in self.iter_data(dense=False):
-                # only min over the actual nonzero values
-                min_val = min(min_val, data.data.min())
-        else:
-            min_val = zeros(len(self.ids(axis=axis)), dtype=self.dtype)
-
-            for idx, data in enumerate(self.iter_data(dense=False, axis=axis)):
-                min_val[idx] = data.data.min()
-
-        return min_val
+        return self._nonzero_extreme(np.minimum, axis)
 
     def max(self, axis='sample'):
         """Get the maximum nonzero value over an axis
@@ -2923,21 +2600,7 @@ class Table:
         [ 2.  5.]
 
         """
-        if axis not in ['sample', 'observation', 'whole']:
-            raise UnknownAxisError(axis)
-
-        if axis == 'whole':
-            max_val = -np.inf
-            for data in self.iter_data(dense=False):
-                # only min over the actual nonzero values
-                max_val = max(max_val, data.data.max())
-        else:
-            max_val = np.empty(len(self.ids(axis=axis)), dtype=self.dtype)
-
-            for idx, data in enumerate(self.iter_data(dense=False, axis=axis)):
-                max_val[idx] = data.data.max()
-
-        return max_val
+        return self._nonzero_extreme(np.maximum, axis)
 
     def subsample(self, n, axis='sample', by_id=False, with_replacement=False,
                   seed=None):
@@ -3028,19 +2691,15 @@ class Table:
         if by_id:
             ids = table.ids(axis=axis).copy()
             rng.shuffle(ids)
-            subset = set(ids[:n])
-            table.filter(lambda v, i, md: i in subset, axis=axis)
+            table.filter(ids[:n], axis=axis)
         else:
-            data = table._get_sparse_data()
-            subsample(data, n, with_replacement, rng)
-            table._data = data
+            indptr, _, data = table._coo.compressed(1)
+            data = data.copy()
+            subsample_vectors(data, indptr, n, with_replacement, rng)
+            table._coo = table._coo.with_compressed_values(1, data)
+            table.remove_empty(axis=axis)
 
-            table.filter(lambda v, i, md: v.sum() > 0, axis=axis)
-
-        inv_axis = self._invert_axis(axis)
-        table.filter(lambda v, i, md: v.sum() > 0, axis=inv_axis)
-
-        return table
+        return table.remove_empty(axis=self._invert_axis(axis))
 
     def pa(self, inplace=True):
         """Convert the table to presence/absence data
@@ -3074,10 +2733,9 @@ class Table:
         >>> print(table.data('O2', 'observation'))
         [ 1.  1.  1.]
         """
-        def transform_f(data, id_, metadata):
-            return np.where(data != 0, 1., 0.)
-
-        return self.transform(transform_f, inplace=inplace)
+        table = self if inplace else self.copy()
+        table._coo = table._coo.with_values(np.ones(table.nnz))
+        return table
 
     def transform(self, f, axis='sample', inplace=True):
         """Iterate over `axis`, applying a function `f` to each vector.
@@ -3168,18 +2826,16 @@ class Table:
 
         """
         table = self if inplace else self.copy()
+        axis_num = table._axis_to_num(axis)
 
-        metadata = table.metadata(axis=axis)
-        ids = table.ids(axis=axis)
-        arr = table._get_sparse_data(axis=axis)
+        indptr, _, data = table._coo.compressed(axis_num)
+        data = data.copy()
+        for start, end, id_, md in zip(indptr[:-1], indptr[1:],
+                                       table.ids(axis=axis),
+                                       table._metadata_or_nones(axis)):
+            data[start:end] = f(data[start:end], id_, md)
 
-        axis = table._axis_to_num(axis)
-
-        _transform(arr, ids, metadata, f, axis)
-        arr.eliminate_zeros()
-
-        table._data = arr
-
+        table._coo = table._coo.with_compressed_values(axis_num, data)
         return table
 
     def rankdata(self, axis='sample', inplace=True, method='average'):
@@ -3231,11 +2887,9 @@ class Table:
         o4	1.0	4.0	1.0
 
         """
-        import scipy.stats
-
-        def f(val, id_, _):
-            return scipy.stats.rankdata(val, method=method)
-        return self.transform(f, axis=axis, inplace=inplace)
+        table = self if inplace else self.copy()
+        table._coo = table._coo.rank(table._axis_to_num(axis), method)
+        return table
 
     def norm(self, axis='sample', inplace=True):
         """Normalize in place sample values by an observation, or vice versa.
@@ -3304,10 +2958,12 @@ class Table:
         O1  1.0 0.0
         O2  0.857142857143  0.142857142857
         """
-        def f(val, id_, _):
-            return val / float(val.sum())
-
-        return self.transform(f, axis=axis, inplace=inplace)
+        table = self if inplace else self.copy()
+        axis_num = table._axis_to_num(axis)
+        coo = table._coo
+        totals = coo.sum(axis_num)[coo.index(axis_num)]
+        table._coo = coo.with_values(coo.val / totals)
+        return table
 
     def nonzero(self):
         """Yields locations of nonzero elements within the data matrix
@@ -3317,19 +2973,10 @@ class Table:
         generator
             Yields ``(observation_id, sample_id)`` for each nonzero element
         """
-        csr = self._data.tocsr()
         samp_ids = self.ids()
         obs_ids = self.ids(axis='observation')
-
-        indptr = csr.indptr
-        indices = csr.indices
-        for row_idx in range(indptr.size - 1):
-            start = indptr[row_idx]
-            end = indptr[row_idx+1]
-
-            obs_id = obs_ids[row_idx]
-            for col_idx in indices[start:end]:
-                yield (obs_id, samp_ids[col_idx])
+        for row, col in zip(self._coo.row, self._coo.col):
+            yield (obs_ids[row], samp_ids[col])
 
     def nonzero_counts(self, axis, binary=True):
         """Get nonzero summaries about an axis
@@ -3347,51 +2994,11 @@ class Table:
         numpy.array
             Counts in index order to the axis
         """
-        if binary:
-            dtype = 'int'
-
-            def op(x):
-                return x.nonzero()[0].size
-        else:
-            dtype = self.dtype
-
-            def op(x):
-                return x.sum()
-
         if axis in ('sample', 'observation'):
-            # can use np.bincount for CSMat or ScipySparse
-            result = zeros(len(self.ids(axis=axis)), dtype=dtype)
-            for idx, vals in enumerate(self.iter_data(axis=axis)):
-                result[idx] = op(vals)
-        else:
-            result = zeros(1, dtype=dtype)
-            for vals in self.iter_data():
-                result[0] += op(vals)
-
-        return result
-
-    def _union_id_order(self, a, b):
-        """Determines merge order for id lists A and B"""
-        all_ids = list(a[:])
-        all_ids.extend(b[:])
-        new_order = {}
-        idx = 0
-        for id_ in all_ids:
-            if id_ not in new_order:
-                new_order[id_] = idx
-                idx += 1
-        return new_order
-
-    def _intersect_id_order(self, a, b):
-        """Determines the merge order for id lists A and B"""
-        all_b = set(b[:])
-        new_order = {}
-        idx = 0
-        for id_ in a:
-            if id_ in all_b:
-                new_order[id_] = idx
-                idx += 1
-        return new_order
+            if binary:
+                return self._coo.counts(self._axis_to_num(axis))
+            return self.sum(axis)
+        return np.array([self.nnz if binary else self._coo.val.sum()])
 
     def remove_empty(self, axis='whole', inplace=True):
         """Remove empty samples or observations from the table
@@ -3418,17 +3025,8 @@ class Table:
         if axis not in ['sample', 'observation', 'whole']:
             raise UnknownAxisError(axis)
 
-        if inplace:
-            table = self
-        else:
-            table = self.copy()
-
-        if axis == 'whole':
-            axes = ['sample', 'observation']
-        else:
-            axes = [axis]
-
-        for ax in axes:
+        table = self if inplace else self.copy()
+        for ax in ['sample', 'observation'] if axis == 'whole' else [axis]:
             table.filter(table.ids(axis=ax)[table.sum(axis=ax) > 0], axis=ax)
 
         return table
@@ -3562,180 +3160,33 @@ class Table:
         """
         if isinstance(others, self.__class__):
             others = [others, ]
+        tables = [self, *others]
 
         # we grow along the opposite axis
         invaxis = self._invert_axis(axis)
-        if axis == 'sample':
-            dim_getter = itemgetter(1)
-            stack = hstack
-            invstack = vstack
-        else:
-            dim_getter = itemgetter(0)
-            stack = vstack
-            invstack = hstack
 
-        axis_ids = set()
-        invaxis_ids = set()
-        invaxis_metadata = {}
+        concat_ids = np.concatenate([t.ids(axis=axis) for t in tables])
+        if len(set(concat_ids.tolist())) != len(concat_ids):
+            raise DisjointIDError("IDs are not disjoint")
+        concat_md = [m for t in tables for m in t._metadata_or_nones(axis)]
 
-        all_tables = others[:]
-        all_tables.insert(0, self)
-
-        # verify disjoint, and fetch all ids from all tables
-        for table in all_tables:
-            table_axis_ids = table.ids(axis=axis)
-            table_invaxis_order = table.ids(axis=invaxis)
-            table_invaxis = set(table_invaxis_order)
-
-            # test we have disjoint IDs
-            if not axis_ids.isdisjoint(table_axis_ids):
-                raise DisjointIDError("IDs are not disjoint")
-            axis_ids.update(table_axis_ids)
-
-            if set(table_invaxis) - invaxis_ids:
-                for i in (set(table_invaxis) - invaxis_ids):
-                    invaxis_metadata[i] = table.metadata(i, axis=invaxis)
-
-                # add to our perspective all inv axis IDs
-                invaxis_ids.update(table_invaxis)
-
-        invaxis_order = sorted(invaxis_ids)
-
-        # determine what inv axis IDs do not exist per table, and pad and sort
-        # as necessary
-        padded_tables = []
-        for table in all_tables:
-            missing_ids = list(invaxis_ids - set(table.ids(axis=invaxis)))
-
-            if missing_ids:
-                # determine new shape
-                n_invaxis = len(missing_ids)
-                n_axis = len(table.ids(axis=axis))
-                if axis == 'sample':
-                    shape = (n_invaxis, n_axis)
-                else:
-                    shape = (n_axis, n_invaxis)
-
-                # create the padded matrix
-                zerod = csr_matrix(shape)
-                tmp_mat = invstack([table.matrix_data, zerod])
-
-                # resolve invert axis ids and metadata
-                tmp_inv_ids = list(table.ids(axis=invaxis))
-                tmp_inv_ids.extend(missing_ids)
-                tmp_inv_md = table.metadata(axis=invaxis)
-                if tmp_inv_md is None:
-                    tmp_inv_md = [None] * len(table.ids(axis=invaxis))
-                else:
-                    tmp_inv_md = list(tmp_inv_md)
-                tmp_inv_md.extend([invaxis_metadata[i] for i in missing_ids])
-
-                # resolve axis ids and metadata
-                tmp_ids = list(table.ids(axis=axis))
-                tmp_md = table.metadata(axis=axis)
-
-                # resolve construction based off axis. This really should be
-                # pushed to a classmethod.
-                if axis == 'sample':
-                    tmp_table = self.__class__(tmp_mat, tmp_inv_ids, tmp_ids,
-                                               tmp_inv_md, tmp_md)
-                else:
-                    tmp_table = self.__class__(tmp_mat, tmp_ids, tmp_inv_ids,
-                                               tmp_md, tmp_inv_md)
-            else:
-                tmp_table = table
-
-            # sort the table if necessary
-            if (tmp_table.ids(axis=invaxis) == invaxis_order).all():
-                padded_tables.append(tmp_table)
-            else:
-                padded_tables.append(tmp_table.sort_order(invaxis_order,
-                                                          axis=invaxis))
-
-        # actually concatenate the matrices, IDs and metadata
-        concat_mat = stack([t.matrix_data for t in padded_tables])
-        concat_ids = np.concatenate([t.ids(axis=axis) for t in padded_tables])
-        concat_md = []
-        for table in padded_tables:
-            metadata = table.metadata(axis=axis)
-            if metadata is None:
-                metadata = [None] * dim_getter(table.shape)
-            concat_md.extend(metadata)
-
-        # inverse axis sourced from whatever is in the first table
-        inv_md = padded_tables[0].metadata(axis=invaxis)
-        if axis == 'sample':
-            concat = self.__class__(concat_mat, invaxis_order, concat_ids,
-                                    inv_md, concat_md, type=self.type)
-        else:
-            concat = self.__class__(concat_mat, concat_ids, invaxis_order,
-                                    concat_md, inv_md, type=self.type)
-
-        return concat
-
-    def _fast_merge(self, others):
-        """For simple merge operations it is faster to aggregate using pandas
-
-        Parameters
-        ----------
-        others : Table, or Iterable of Table
-            If a Table, then merge with that table. If an iterable, then merge
-            all of the tables
-        """
-        tables = [self] + others
-
-        # gather all identifiers across tables
-        all_features = set(np.hstack([t.ids(axis='observation')
-                                      for t in tables]))
-        all_samples = set(np.hstack([t.ids() for t in tables]))
-
-        # produce a new stable order
-        feature_order = sorted(all_features)
-        sample_order = sorted(all_samples)
-
-        # generate unique integer ids for the identifiers, and let's order
-        # it to be polite
-        feature_map = {i: idx for idx, i in enumerate(feature_order)}
-        sample_map = {i: idx for idx, i in enumerate(sample_order)}
-
-        ntuples = sum([t.nnz for t in tables])
-
-        # we're going to aggregate in COO. per scipy, it is efficient for
-        # construction of large matrices. importantly, it allows for
-        # duplicates which in this case correspond to multiple values for
-        # the same sample/feature across tables. the duplicates are summed
-        # implicitly on conversion to csr/csc.
-        rows = np.empty(ntuples, dtype=np.int32)
-        cols = np.empty(ntuples, dtype=np.int32)
-        data = np.empty(ntuples, dtype=self.matrix_data.dtype)
-
-        offset = 0
+        # the metadata of an ID on the inverse axis is from the first table
+        # which has the ID
+        first_md = {}
         for table in tables:
-            t_nnz = table.nnz
+            for id_, md in zip(table.ids(axis=invaxis).tolist(),
+                               table._metadata_or_nones(invaxis)):
+                first_md.setdefault(id_, md)
+        inv_ids = sorted(first_md)
+        inv_md = [first_md[i] for i in inv_ids]
 
-            coo = table.matrix_data.tocoo()
-
-            # we need to map the index positions in the current table to the
-            # index positions in the full matrix
-            row_map = np.array([feature_map[i]
-                                for i in table.ids(axis='observation')],
-                               dtype=np.int32)
-            col_map = np.array([sample_map[i]
-                                for i in table.ids()],
-                               dtype=np.int32)
-            coo.row = row_map[coo.row]
-            coo.col = col_map[coo.col]
-
-            # store our coo data
-            rows[offset:offset + t_nnz] = coo.row
-            cols[offset:offset + t_nnz] = coo.col
-            data[offset:offset + t_nnz] = coo.data
-            offset += t_nnz
-
-        coo = coo_matrix((data, (rows, cols)),
-                         shape=(len(feature_order), len(sample_order)))
-
-        return self.__class__(coo.tocsr(), feature_order, sample_order)
+        if axis == 'sample':
+            return self.__class__(_add_tables(tables, inv_ids, concat_ids),
+                                  inv_ids, concat_ids, inv_md, concat_md,
+                                  type=self.type)
+        return self.__class__(_add_tables(tables, concat_ids, inv_ids),
+                              concat_ids, inv_ids, concat_md, inv_md,
+                              type=self.type)
 
     def merge(self, other, sample='union', observation='union',
               sample_metadata_f=prefer_self,
@@ -3805,186 +3256,54 @@ class Table:
         O3	10.0	10.0
 
         """
-        s_md = self.metadata()
-        o_md = self.metadata(axis='observation')
-        no_md = (s_md is None) and (o_md is None)
+        no_md = self.metadata() is None and \
+            self.metadata(axis='observation') is None
         ignore_md = (sample_metadata_f is None) and \
             (observation_metadata_f is None)
 
         if no_md or ignore_md:
             if sample == 'union' and observation == 'union':
+                tables = [self]
                 if isinstance(other, (list, set, tuple)):
-                    return self._fast_merge(other)
+                    tables.extend(other)
                 else:
-                    return self._fast_merge([other, ])
+                    tables.append(other)
+                obs_ids, samp_ids = (
+                    sorted({i for t in tables for i in t.ids(axis).tolist()})
+                    for axis in ('observation', 'sample'))
+                return self.__class__(_add_tables(tables, obs_ids, samp_ids),
+                                      obs_ids, samp_ids)
 
-        # determine the sample order in the resulting table
-        if sample == 'union':
-            new_samp_order = self._union_id_order(self.ids(), other.ids())
-        elif sample == 'intersection':
-            new_samp_order = self._intersect_id_order(self.ids(), other.ids())
-        else:
-            raise TableException("Unknown sample merge type: %s" % sample)
+        def merge_axis(how, metadata_f, axis):
+            """The IDs in the resulting table, and their metadata"""
+            ids = self.ids(axis=axis).tolist()
+            other_ids = other.ids(axis=axis).tolist()
+            if how == 'union':
+                ids = list(dict.fromkeys(ids + other_ids))
+            elif how == 'intersection':
+                other_ids = set(other_ids)
+                ids = [i for i in ids if i in other_ids]
+            else:
+                raise TableException("Unknown %s merge type: %s" % (axis, how))
 
-        # determine the observation order in the resulting table
-        if observation == 'union':
-            new_obs_order = self._union_id_order(
-                self.ids(axis='observation'), other.ids(axis='observation'))
-        elif observation == 'intersection':
-            new_obs_order = self._intersect_id_order(
-                self.ids(axis='observation'), other.ids(axis='observation'))
-        else:
-            raise TableException(
-                "Unknown observation merge type: %s" %
-                observation)
+            mds = [dict(zip(t.ids(axis=axis).tolist(),
+                            t._metadata_or_nones(axis)))
+                   for t in (self, other)]
+            return ids, [metadata_f(*(md.get(i) for md in mds)) for i in ids]
 
-        # convert these to lists, no need to be dictionaries and reduces
-        # calls to items() and allows for pre-caluculating insert order
-        new_samp_order = sorted(new_samp_order.items(), key=itemgetter(1))
-        new_obs_order = sorted(new_obs_order.items(), key=itemgetter(1))
+        samp_ids, samp_md = merge_axis(sample, sample_metadata_f, 'sample')
+        obs_ids, obs_md = merge_axis(observation, observation_metadata_f,
+                                     'observation')
 
-        # if we don't have any samples, complain loudly. This is likely from
+        # complain loudly if there is nothing left. This is likely from
         # performing an intersection without overlapping ids
-        if not new_samp_order:
+        if not samp_ids:
             raise TableException("No samples in resulting table!")
-        if not new_obs_order:
+        if not obs_ids:
             raise TableException("No observations in resulting table!")
 
-        # helper index lookups
-        other_obs_idx = other._obs_index
-        self_obs_idx = self._obs_index
-        other_samp_idx = other._sample_index
-        self_samp_idx = self._sample_index
-
-        # pre-calculate sample order from each table. We only need to do this
-        # once which dramatically reduces the number of dict lookups necessary
-        # within the inner loop
-        other_samp_order = []
-        self_samp_order = []
-        for samp_id, nsi in new_samp_order:  # nsi -> new_sample_index
-            other_samp_order.append((nsi, other_samp_idx.get(samp_id, None)))
-            self_samp_order.append((nsi, self_samp_idx.get(samp_id, None)))
-
-        # pre-allocate the a list for placing the resulting vectors as the
-        # placement id is not ordered
-        vals = [None for i in range(len(new_obs_order))]
-
-        # POSSIBLE DECOMPOSITION
-        # resulting sample ids and sample metadata
-        sample_ids = []
-        sample_md = []
-        self_sample_md = self.metadata()
-        other_sample_md = other.metadata()
-        for id_, idx in new_samp_order:
-            sample_ids.append(id_)
-
-            # if we have sample metadata, grab it
-            if self_sample_md is None or not self.exists(id_):
-                self_md = None
-            else:
-                self_md = self_sample_md[self_samp_idx[id_]]
-
-            # if we have sample metadata, grab it
-            if other_sample_md is None or not other.exists(id_):
-                other_md = None
-            else:
-                other_md = other_sample_md[other_samp_idx[id_]]
-
-            sample_md.append(sample_metadata_f(self_md, other_md))
-
-        # POSSIBLE DECOMPOSITION
-        # resulting observation ids and sample metadata
-        obs_ids = []
-        obs_md = []
-        self_obs_md = self.metadata(axis='observation')
-        other_obs_md = other.metadata(axis='observation')
-        for id_, idx in new_obs_order:
-            obs_ids.append(id_)
-
-            # if we have observation metadata, grab it
-            if self_obs_md is None or not self.exists(id_, axis="observation"):
-                self_md = None
-            else:
-                self_md = self_obs_md[self_obs_idx[id_]]
-
-            # if we have observation metadata, grab it
-            if other_obs_md is None or \
-                    not other.exists(id_, axis="observation"):
-                other_md = None
-            else:
-                other_md = other_obs_md[other_obs_idx[id_]]
-
-            obs_md.append(observation_metadata_f(self_md, other_md))
-
-        # length used for construction of new vectors
-        vec_length = len(new_samp_order)
-
-        # walk over observations in our new order
-        for obs_id, new_obs_idx in new_obs_order:
-            # create new vector for matrix values
-            new_vec = zeros(vec_length, dtype='float')
-
-            # This method allows for the creation of a matrix of self type.
-            # See note above
-            # new_vec = data_f()
-
-            # see if the observation exists in other, if so, pull it out.
-            # if not, set to the placeholder missing
-            if other.exists(obs_id, axis="observation"):
-                other_vec = other.data(obs_id, 'observation')
-            else:
-                other_vec = None
-
-            # see if the observation exists in self, if so, pull it out.
-            # if not, set to the placeholder missing
-            if self.exists(obs_id, axis="observation"):
-                self_vec = self.data(obs_id, 'observation')
-            else:
-                self_vec = None
-
-            # short circuit. If other doesn't have any values, then we can just
-            # take all values from self
-            if other_vec is None:
-                for (n_idx, s_idx) in self_samp_order:
-                    if s_idx is not None:
-                        new_vec[n_idx] = self_vec[s_idx]
-
-            # short circuit. If self doesn't have any values, then we can just
-            # take all values from other
-            elif self_vec is None:
-                for (n_idx, o_idx) in other_samp_order:
-                    if o_idx is not None:
-                        new_vec[n_idx] = other_vec[o_idx]
-
-            else:
-                # NOTE: DM 7.5.12, no observed improvement at the profile level
-                # was made on this inner loop by using self_samp_order and
-                # other_samp_order lists.
-
-                # walk over samples in our new order
-                for samp_id, new_samp_idx in new_samp_order:
-                    # pull out each individual sample value. This is expensive,
-                    # but the vectors are in a different alignment. It is
-                    # possible that this could be improved with numpy take but
-                    # needs to handle missing values appropriately
-                    if samp_id not in self_samp_idx:
-                        self_vec_value = 0
-                    else:
-                        self_vec_value = self_vec[self_samp_idx[samp_id]]
-
-                    if samp_id not in other_samp_idx:
-                        other_vec_value = 0
-                    else:
-                        other_vec_value = other_vec[other_samp_idx[samp_id]]
-
-                    new_vec[new_samp_idx] = self_vec_value + other_vec_value
-
-            # convert our new vector to self type as to make sure we don't
-            # accidently force a dense representation in memory
-            vals[new_obs_idx] = self._conv_to_self_type(new_vec)
-
-        return self.__class__(self._conv_to_self_type(vals), obs_ids[:],
-                              sample_ids[:], obs_md, sample_md)
+        return self.__class__(_add_tables([self, other], obs_ids, samp_ids),
+                              obs_ids, samp_ids, obs_md, samp_md)
 
     @classmethod
     def from_hdf5(cls, h5grp, ids=None, axis='sample', parse_fs=None,
@@ -4107,211 +3426,90 @@ html
         >>>     t = Table.from_hdf5(f, ids=["GG_OTU_1"],
         ...                         axis='observation') # doctest: +SKIP
         """
-        import h5py
-        if not isinstance(h5grp, (h5py.Group, h5py.File)):
+        if not is_h5py_group(h5grp):
             raise ValueError("h5grp does not appear to be an HDF5 file or "
                              "group")
 
         if axis not in ['sample', 'observation']:
             raise UnknownAxisError(axis)
 
-        if parse_fs is None:
-            parse_fs = {}
+        # by layout, as there are 2.1 files which state that they are 2.0
+        if not is_h5py_group(h5grp['observation'].get('metadata')):
+            raise ValueError("Not a BIOM-Format 2.1 file. Note that "
+                             "BIOM-Format 2.0 is not supported.")
+
+        axis_ids = {}
+        for ax in ('observation', 'sample'):
+            dset = h5grp[ax]['ids']
+            # .asstr does not handle an empty dataset
+            axis_ids[ax] = (np.asarray(dset.asstr()[:], dtype=str)
+                            if dset.size else dset[:])
+
+        shape = [len(axis_ids['observation']), len(axis_ids['sample'])]
+        keep = {'observation': slice(None), 'sample': slice(None)}
+        if ids is None:
+            # in the order of a Coo, whichever the axis
+            matrix = h5grp['observation/matrix']
+            coo = Coo.from_compressed(matrix['indptr'][:],
+                                      matrix['indices'][:],
+                                      matrix['data'][:], shape)
+        else:
+            ids = {general_parser(i) for i in ids}
+            kept = np.flatnonzero([i in ids for i in axis_ids[axis].tolist()])
+            if subset_with_metadata and len(kept) != len(ids):
+                raise ValueError("The following ids could not be found in the "
+                                 "biom table: %s" %
+                                 (ids - set(axis_ids[axis].tolist())))
+            keep[axis] = kept
+            axis_ids[axis] = axis_ids[axis][kept]
+            axis_num = 0 if axis == 'observation' else 1
+            shape[axis_num] = len(kept)
+            coo = _read_hdf5_vectors(h5grp[axis]['matrix'], kept, shape,
+                                     axis_num)
 
         if not subset_with_metadata and ids is not None:
-            ids = set(ids)
+            return Table(coo, axis_ids['observation'], axis_ids['sample'])
 
-            raw_indices = h5grp['%s/matrix/indices' % axis]
-            raw_indptr = h5grp['%s/matrix/indptr' % axis]
-            raw_data = h5grp['%s/matrix/data' % axis]
-            axis_ids = h5grp['%s/ids' % axis][:]
+        parsers = dict.fromkeys(_LIST_CATEGORIES, vlen_list_of_str_parser)
+        parsers.update(parse_fs or {})
 
-            to_keep = np.array([i for i, id_ in enumerate(axis_ids)
-                                if id_ in ids], dtype=int)
-            start_end = [(raw_indptr[i], raw_indptr[i+1]) for i in to_keep]
-            indptr = np.empty(len(to_keep) + 1, dtype=np.int32)
-            indptr[0] = 0
-            indptr[1:] = np.array([e - s for s, e in start_end]).cumsum()
-            data = np.concatenate([raw_data[s:e] for s, e in start_end])
-            indices = np.concatenate([raw_indices[s:e] for s, e in start_end])
-
-            if axis == 'sample':
-                obs_ids = h5grp['observation/ids'][:]
-                samp_ids = axis_ids[to_keep]
-                shape = (len(obs_ids), len(to_keep))
-                mat = csc_matrix((data, indices, indptr), shape=shape)
-            else:
-                samp_ids = h5grp['sample/ids'][:]
-                obs_ids = axis_ids[to_keep]
-                shape = (len(to_keep), len(samp_ids))
-                mat = csr_matrix((data, indices, indptr), shape=shape)
-
-            # use a fixed width dtype
-            obs_ids_dtype = 'U%d' % max([len(v) for v in obs_ids])
-            samp_ids_dtype = 'U%d' % max([len(v) for v in samp_ids])
-            obs_ids = np.asarray(obs_ids, dtype=obs_ids_dtype)
-            samp_ids = np.asarray(samp_ids, dtype=samp_ids_dtype)
-
-            return Table(mat, obs_ids, samp_ids)
-
-        id_ = h5grp.attrs['id']
-        create_date = h5grp.attrs['creation-date']
-        generated_by = h5grp.attrs['generated-by']
-
-        if hasattr(datetime, "fromisoformat"):
-            try:
-                create_date = datetime.fromisoformat(create_date)
-            except (TypeError, ValueError):
-                pass
-
-        shape = h5grp.attrs['shape']
-        type_ = None if h5grp.attrs['type'] == '' else h5grp.attrs['type']
-
-        if isinstance(id_, bytes):
-            id_ = id_.decode('ascii')
-
-        if isinstance(type_, bytes):
-            type_ = type_.decode('ascii')
-
-        def ensure_utf8(x):
-            if isinstance(x, bytes):
-                return x.decode('utf8')
-            else:
-                return
-
-        def axis_load(grp):
-            """Loads all the data of the given group"""
-            # fetch all of the IDs
-            ids = grp['ids']
-
-            if ids.size > 0:
-                ids = ids.asstr()[:]
-                ids_dtype = 'U%d' % max([len(v) for v in ids])
-                ids = np.asarray(ids, dtype=ids_dtype)
-            else:
-                # .asstr does not handle an empty dataset
-                ids = ids[:]
-
-            parser = defaultdict(lambda: general_parser)
-            parser['taxonomy'] = vlen_list_of_str_parser
-            parser['Taxonomy'] = vlen_list_of_str_parser
-            parser['KEGG_Pathways'] = vlen_list_of_str_parser
-            parser['collapsed_ids'] = vlen_list_of_str_parser
-            parser.update(parse_fs)
-
-            # fetch ID specific metadata
-            md = [{} for i in range(len(ids))]
-            for category, dset in grp['metadata'].items():
+        def load_metadata(ax):
+            md = [{} for _ in axis_ids[ax]]
+            for category, dset in h5grp[ax]['metadata'].items():
                 category = category.replace('@@SLASH@@', '/')
-                parse_f = parser[category]
-                data = dset[:]
-                for md_dict, data_row in zip(md, data):
-                    md_dict[category] = parse_f(data_row)
+                parse_f = parsers.get(category, general_parser)
+                for md_dict, value in zip(md, dset[:][keep[ax]]):
+                    md_dict[category] = parse_f(value)
+            group_md = {
+                key: (general_parser(dset.attrs.get('data_type', '')),
+                      general_parser(dset[0]))
+                for key, dset in h5grp[ax]['group-metadata'].items()}
+            return md, group_md
 
-            # If there was no metadata on the axis, set it up as none
-            md = md if any(md) else None
+        obs_md, obs_group_md = load_metadata('observation')
+        samp_md, samp_group_md = load_metadata('sample')
 
-            # Fetch the group metadata
-            grp_md = {cat: ensure_utf8(val[0])
-                      for cat, val in grp['group-metadata'].items()}
-            return ids, md, grp_md
+        create_date = h5grp.attrs['creation-date']
+        try:
+            create_date = datetime.fromisoformat(create_date)
+        except (TypeError, ValueError):
+            pass
 
-        obs_ids, obs_md, obs_grp_md = axis_load(h5grp['observation'])
-        samp_ids, samp_md, samp_grp_md = axis_load(h5grp['sample'])
-
-        # load the data
-        data_grp = h5grp[axis]['matrix']
-        h5_data = data_grp["data"]
-        h5_indices = data_grp["indices"]
-        h5_indptr = data_grp["indptr"]
-
-        # Check if we need to subset the biom table
-        if ids is not None:
-            def _get_ids(source_ids, desired_ids):
-                """If desired_ids is not None, makes sure that it is a subset
-                of source_ids and returns the desired_ids array-like and a
-                boolean array indicating where the desired_ids can be found in
-                source_ids"""
-                if desired_ids is None:
-                    ids = source_ids[:]
-                    idx = np.ones(source_ids.shape, dtype=bool)
-                else:
-                    desired_ids = np.asarray(desired_ids)
-                    # Get the index of the source ids to include
-                    idx = np.isin(source_ids, desired_ids)
-                    # Retrieve only the ids that we are interested on
-                    ids = source_ids[idx]
-                    # Check that all desired ids have been found on source ids
-
-                    if ids.shape != desired_ids.shape:
-                        raise ValueError("The following ids could not be "
-                                         "found in the biom table: %s" %
-                                         (set(desired_ids) - set(ids)))
-                return ids, idx
-
-            # Get the observation and sample ids that we are interested in
-            samp, obs = (ids, None) if axis == 'sample' else (None, ids)
-            obs_ids, obs_idx = _get_ids(obs_ids, obs)
-            samp_ids, samp_idx = _get_ids(samp_ids, samp)
-
-            # Get the new matrix shape
-            shape = (len(obs_ids), len(samp_ids))
-
-            # Fetch the metadata that we are interested in
-            def _subset_metadata(md, idx):
-                """If md has data, returns the subset indicated by idx, a
-                boolean array"""
-                if md:
-                    md = list(np.asarray(md)[np.where(idx)])
-                return md
-
-            obs_md = _subset_metadata(obs_md, obs_idx)
-            samp_md = _subset_metadata(samp_md, samp_idx)
-
-            # load the subset of the data
-            idx = samp_idx if axis == 'sample' else obs_idx
-            keep = np.where(idx)[0]
-            indptr_indices = sorted(
-                (h5_indptr[i], h5_indptr[i+1]) for i in keep
-            )
-            # Create the new indptr
-            indptr_subset = np.array([end - start
-                                      for start, end in indptr_indices])
-            indptr = np.empty(len(keep) + 1, dtype=np.int32)
-            indptr[0] = 0
-            indptr[1:] = indptr_subset.cumsum()
-
-            data = np.hstack([h5_data[start:end]
-                              for start, end in indptr_indices])
-            indices = np.hstack([h5_indices[start:end]
-                                 for start, end in indptr_indices])
-        else:
-            # no subset need, just pass all data to scipy
-            data = h5_data
-            indices = h5_indices
-            indptr = h5_indptr
-
-        cs = (data, indices, indptr)
-
-        if axis == 'sample':
-            matrix = csc_matrix(cs, shape=shape)
-        else:
-            matrix = csr_matrix(cs, shape=shape)
-
-        t = Table(matrix, obs_ids, samp_ids, obs_md or None,
-                  samp_md or None, type=type_, create_date=create_date,
-                  generated_by=generated_by, table_id=id_,
-                  observation_group_metadata=obs_grp_md,
-                  sample_group_metadata=samp_grp_md)
+        t = Table(coo, axis_ids['observation'], axis_ids['sample'],
+                  obs_md, samp_md,
+                  type=general_parser(h5grp.attrs['type']) or None,
+                  create_date=create_date,
+                  generated_by=h5grp.attrs['generated-by'],
+                  table_id=general_parser(h5grp.attrs['id']),
+                  observation_group_metadata=obs_group_md,
+                  sample_group_metadata=samp_group_md)
 
         if ids is not None:
             # filter out any empty samples or observations which may exist due
             # to subsetting
-            def any_value(vals, id_, md):
-                return np.any(vals)
-
-            axis = 'observation' if axis == 'sample' else 'sample'
-            t.filter(any_value, axis=axis)
+            inv_axis = t._invert_axis(axis)
+            t.filter(t.ids(axis=inv_axis)[t.nonzero_counts(inv_axis) > 0],
+                     axis=inv_axis)
 
         return t
 
@@ -4342,18 +3540,14 @@ html
         O1  0.0  1.0  2.0
         O2  3.0  4.0  5.0
         """
+        pd = import_optional('pandas', 'Table.to_dataframe')
         index = self.ids(axis='observation')
         columns = self.ids()
-
-        import pandas as pd
         if dense:
-            mat = self.matrix_data.toarray()
-            constructor = pd.DataFrame
-        else:
-            mat = self.matrix_data.copy()
-            constructor = partial(pd.DataFrame.sparse.from_spmatrix)
-
-        return constructor(mat, index=index, columns=columns)
+            return pd.DataFrame(self._coo.toarray(), index=index,
+                                columns=columns)
+        return pd.DataFrame.sparse.from_spmatrix(
+            self.matrix_data.copy(), index=index, columns=columns)
 
     def to_anndata(self, dense=False, dtype="float32", transpose=True):
         """Convert Table to AnnData format
@@ -4386,16 +3580,8 @@ html
             obs: 'environment'
             var: 'taxonomy_0', 'taxonomy_1'
         """
-        try:
-            import anndata
-        except ImportError:
-            raise ImportError(
-                "Please install anndata package -- `pip install anndata`"
-            )
-        mat = self.matrix_data
-
-        if dense:
-            mat = mat.toarray()
+        anndata = import_optional('anndata', 'Table.to_anndata')
+        mat = self._coo.toarray() if dense else self.matrix_data
 
         # anndata 0.13 removed the AnnData(dtype=...) argument
         mat = mat.astype(dtype)
@@ -4405,9 +3591,7 @@ html
 
         adata = anndata.AnnData(mat, obs=obs, var=var)
         # Convention for scRNA-seq analysis in Python
-        adata = adata.transpose()
-
-        return adata
+        return adata.transpose()
 
     def metadata_to_dataframe(self, axis):
         """Convert axis metadata to a Pandas DataFrame
@@ -4612,43 +3796,27 @@ html
         """
         if format_fs is None:
             format_fs = {}
+        if creation_date is None:
+            creation_date = datetime.now()
 
-        # cache nnz to avoid multiple calls to eliminate_zeros() as it is
-        # expensive per profiling
-        nnz = self.nnz
         h5grp.attrs['id'] = self.table_id if self.table_id else "No Table ID"
         h5grp.attrs['type'] = self.type if self.type else ""
         h5grp.attrs['format-url'] = "http://biom-format.org"
         h5grp.attrs['format-version'] = self.format_version
         h5grp.attrs['generated-by'] = generated_by
-        if creation_date is None:
-            h5grp.attrs['creation-date'] = datetime.now().isoformat()
-        else:
-            h5grp.attrs['creation-date'] = creation_date.isoformat()
+        h5grp.attrs['creation-date'] = creation_date.isoformat()
         h5grp.attrs['shape'] = self.shape
-        h5grp.attrs['nnz'] = nnz
+        h5grp.attrs['nnz'] = self.nnz
 
-        compression = None
-        if compress is True:
-            compression = 'gzip'
+        compression = 'gzip' if compress is True else None
 
-        formatter = defaultdict(lambda: general_formatter)
-        formatter['taxonomy'] = vlen_list_of_str_formatter
-        formatter['Taxonomy'] = vlen_list_of_str_formatter
-        formatter['KEGG_Pathways'] = vlen_list_of_str_formatter
-        formatter['collapsed_ids'] = vlen_list_of_str_formatter
-        formatter.update(format_fs)
+        formatters = dict.fromkeys(_LIST_CATEGORIES,
+                                   vlen_list_of_str_formatter)
+        formatters.update(format_fs)
 
-        for axis, order in zip(['observation', 'sample'], ['csr', 'csc']):
+        for axis_num, axis in enumerate(['observation', 'sample']):
             grp = h5grp.create_group(axis)
-
-            self._data = self._data.asformat(order)
-
             ids = self.ids(axis=axis)
-            len_ids = len(ids)
-            len_indptr = len(self._data.indptr)
-            len_data = nnz
-
             md = self.metadata(axis=axis)
 
             # Create the group for the metadata
@@ -4667,40 +3835,32 @@ html
                 for category in list(md[0]):
                     # Create the dataset for the current category,
                     # putting values in id order
-                    formatter[category](grp, category, md, compression)
-
-            group_md = self.group_metadata(axis)
+                    formatters.get(category, general_formatter)(
+                        grp, category, md, compression)
 
             # Create the group for the group metadata
             grp.create_group('group-metadata')
+            for key, value in (self.group_metadata(axis) or {}).items():
+                datatype, val = value
+                grp_dataset = grp.create_dataset(
+                    'group-metadata/%s' % key,
+                    shape=(1,), dtype=H5PY_VLEN_STR,
+                    data=val, compression=compression)
+                grp_dataset.attrs['data_type'] = datatype
 
-            if group_md:
-                for key, value in group_md.items():
-                    datatype, val = value
-                    grp_dataset = grp.create_dataset(
-                        'group-metadata/%s' % key,
-                        shape=(1,), dtype=H5PY_VLEN_STR,
-                        data=val, compression=compression)
-                    grp_dataset.attrs['data_type'] = datatype
-
+            indptr, indices, data = self._coo.compressed(axis_num)
             grp.create_group('matrix')
-            grp.create_dataset('matrix/data', shape=(len_data,),
-                               dtype=np.float64,
-                               data=self._data.data,
+            grp.create_dataset('matrix/data', dtype=np.float64, data=data,
                                compression=compression)
-            grp.create_dataset('matrix/indices', shape=(len_data,),
-                               dtype=np.int32,
-                               data=self._data.indices,
+            grp.create_dataset('matrix/indices', dtype=np.int32, data=indices,
                                compression=compression)
-            grp.create_dataset('matrix/indptr', shape=(len_indptr,),
-                               dtype=np.int32,
-                               data=self._data.indptr,
+            grp.create_dataset('matrix/indptr', dtype=np.int32, data=indptr,
                                compression=compression)
 
-            if len_ids > 0:
+            if len(ids) > 0:
                 # if we store IDs in the table as numpy arrays then this store
                 # is cleaner, as is the parse
-                grp.create_dataset('ids', shape=(len_ids,),
+                grp.create_dataset('ids', shape=(len(ids),),
                                    dtype=H5PY_VLEN_STR,
                                    data=[i.encode('utf8') for i in ids],
                                    compression=compression)
@@ -4768,37 +3928,26 @@ html
         >>> t = Table.from_json(json_obj)
 
         """
-        sample_ids = [col['id'] for col in json_table['columns']]
-        sample_metadata = [col['metadata'] for col in json_table['columns']]
-        obs_ids = [row['id'] for row in json_table['rows']]
-        obs_metadata = [row['metadata'] for row in json_table['rows']]
-        dtype = MATRIX_ELEMENT_TYPE[json_table['matrix_element_type']]
+        warn_deprecated_format('JSON')
         if 'matrix_type' in json_table:
-            if json_table['matrix_type'] == 'dense':
-                input_is_dense = True
-            else:
-                input_is_dense = False
-        type_ = json_table['type']
+            input_is_dense = json_table['matrix_type'] == 'dense'
 
-        if data_pump is None:
-            data = json_table['data']
-        else:
-            data = data_pump
         create_date = None
-        if hasattr(datetime, "fromisoformat"):
-            try:
-                create_date = datetime.fromisoformat(json_table['date'])
-            except (TypeError, ValueError):
-                pass
-        table_obj = Table(data, obs_ids, sample_ids,
-                          obs_metadata, sample_metadata,
-                          shape=json_table['shape'],
-                          dtype=dtype,
-                          type=type_,
-                          create_date=create_date,
-                          generated_by=json_table['generated_by'],
-                          input_is_dense=input_is_dense)
-        return table_obj
+        try:
+            create_date = datetime.fromisoformat(json_table['date'])
+        except (TypeError, ValueError):
+            pass
+
+        rows, columns = json_table['rows'], json_table['columns']
+        return Table(json_table['data'] if data_pump is None else data_pump,
+                     [row['id'] for row in rows],
+                     [col['id'] for col in columns],
+                     [row['metadata'] for row in rows],
+                     [col['metadata'] for col in columns],
+                     type=json_table['type'],
+                     create_date=create_date,
+                     generated_by=json_table['generated_by'],
+                     input_is_dense=input_is_dense)
 
     def to_json(self, generated_by, direct_io=None, creation_date=None):
         """Returns a JSON string representing the table in BIOM format.
@@ -4819,169 +3968,36 @@ html
         str
             A JSON-formatted string representing the biom table
         """
+        warn_deprecated_format('JSON')
         if not isinstance(generated_by, str):
             raise TableException("Must specify a generated_by string")
 
         if creation_date is None:
-            creation_date = datetime.now().isoformat()
-        else:
-            creation_date = creation_date.isoformat()
+            creation_date = datetime.now()
 
-        # Fill in top-level metadata.
-        if direct_io:
-            direct_io.write('{')
-            direct_io.write('"id": "%s",' % str(self.table_id))
-            direct_io.write(
-                '"format": "%s",' %
-                get_biom_format_version_string((1, 0)))  # JSON table -> 1.0.0
-            direct_io.write(
-                '"format_url": "%s",' %
-                get_biom_format_url_string())
-            direct_io.write('"generated_by": "%s",' % generated_by)
-            direct_io.write('"date": "%s",' % creation_date)
-        else:
-            id_ = '"id": "%s",' % str(self.table_id)
-            format_ = '"format": "%s",' % get_biom_format_version_string(
-                (1, 0))  # JSON table -> 1.0.0
-            format_url = '"format_url": "%s",' % get_biom_format_url_string()
-            generated_by = '"generated_by": "%s",' % generated_by
-            date = '"date": "%s",' % creation_date
+        def describe(axis):
+            return [{'id': id_, 'metadata': md} for id_, md in
+                    zip(self.ids(axis=axis), self._metadata_or_nones(axis))]
 
-        # Determine if we have any data in the matrix, and what the shape of
-        # the matrix is.
-        try:
-            num_rows, num_cols = self.shape
-        except:  # noqa
-            num_rows = num_cols = 0
-        has_data = True if num_rows > 0 and num_cols > 0 else False
+        coo = self._coo
+        result = json.dumps({
+            'id': str(self.table_id),
+            'format': get_biom_format_version_string((1, 0)),
+            'format_url': get_biom_format_url_string(),
+            'matrix_type': 'sparse',
+            'generated_by': generated_by,
+            'date': creation_date.isoformat(),
+            'type': self.type,
+            'matrix_element_type': 'int' if self.is_empty() else 'float',
+            'shape': self.shape,
+            'data': list(zip(coo.row.tolist(), coo.col.tolist(),
+                             coo.val.tolist())),
+            'rows': describe('observation'),
+            'columns': describe('sample')}, cls=NpEncoder)
 
-        # Default the matrix element type to test to be an integer in case we
-        # don't have any data in the matrix to test.
-        test_element = 0
-        if has_data:
-            test_element = self[0, 0]
-
-        # Determine the type of elements the matrix is storing.
-        if isinstance(test_element, int):
-            matrix_element_type = "int"
-        elif isinstance(test_element, float):
-            matrix_element_type = "float"
-        elif isinstance(test_element, str):
-            matrix_element_type = "str"
-        else:
-            raise TableException("Unsupported matrix data type.")
-
-        # Fill in details about the matrix.
-        if direct_io:
-            direct_io.write(
-                '"matrix_element_type": "%s",' %
-                matrix_element_type)
-            direct_io.write('"shape": [%d, %d],' % (num_rows, num_cols))
-        else:
-            matrix_element_type = '"matrix_element_type": "%s",' % \
-                matrix_element_type
-            shape = '"shape": [%d, %d],' % (num_rows, num_cols)
-
-        # Fill in the table type
-        if self.type is None:
-            type_ = '"type": null,'
-        else:
-            type_ = '"type": "%s",' % self.type
-
-        if direct_io:
-            direct_io.write(type_)
-
-        # Fill in details about the rows in the table and fill in the matrix's
-        # data. BIOM 2.0+ is now only sparse
-        if direct_io:
-            direct_io.write('"matrix_type": "sparse",')
-            direct_io.write('"data": [')
-        else:
-            matrix_type = '"matrix_type": "sparse",'
-            data = ['"data": [']
-
-        max_row_idx = len(self.ids(axis='observation')) - 1
-        max_col_idx = len(self.ids()) - 1
-        rows = ['"rows": [']
-        have_written = False
-        for obs_index, obs in enumerate(self.iter(axis='observation')):
-            # i'm crying on the inside
-            if obs_index != max_row_idx:
-                rows.append(
-                    f'{{"id": {dumps(obs[1])}, "metadata": {dumps(obs[2])}}},'
-                )
-            else:
-                rows.append(
-                    f'{{"id": {dumps(obs[1])}, "metadata": {dumps(obs[2])}}}],'
-                )
-
-            # turns out its a pain to figure out when to place commas. the
-            # simple work around, at the expense of a little memory
-            # (bound by the number of samples) is to build of what will be
-            # written, and then add in the commas where necessary.
-            built_row = []
-            for col_index, val in enumerate(obs[0]):
-                if float(val) != 0.0:
-                    built_row.append(
-                        "[%d,%d,%f]" % (obs_index, col_index, val)
-                    )
-            if built_row:
-                # if we have written a row already, its safe to add a comma
-                if have_written:
-                    if direct_io:
-                        direct_io.write(',')
-                    else:
-                        data.append(',')
-                if direct_io:
-                    direct_io.write(','.join(built_row))
-                else:
-                    data.append(','.join(built_row))
-
-                have_written = True
-
-        # finalize the data block
-        if direct_io:
-            direct_io.write("],")
-        else:
-            data.append("],")
-
-        # Fill in details about the columns in the table.
-        columns = ['"columns": [']
-        for samp_index, samp in enumerate(self.iter()):
-            if samp_index != max_col_idx:
-                columns.append('{{"id": {}, "metadata": {}}},'.format(
-                    dumps(samp[1]), dumps(samp[2])))
-            else:
-                columns.append('{{"id": {}, "metadata": {}}}]'.format(
-                    dumps(samp[1]), dumps(samp[2])))
-
-        if rows[0] == '"rows": [' and len(rows) == 1:
-            # empty table case
-            rows = ['"rows": [],']
-            columns = ['"columns": []']
-
-        rows = ''.join(rows)
-        columns = ''.join(columns)
-
-        if direct_io:
-            direct_io.write(rows)
-            direct_io.write(columns)
-            direct_io.write('}')
-        else:
-            return "{%s}" % ''.join([
-                id_,
-                format_,
-                format_url,
-                matrix_type,
-                generated_by,
-                date,
-                type_,
-                matrix_element_type,
-                shape,
-                ''.join(data),
-                rows,
-                columns,
-            ])
+        if direct_io is None:
+            return result
+        direct_io.write(result)
 
     @staticmethod
     def from_adjacency(lines):
@@ -5029,56 +4045,31 @@ html
             else:
                 raise ValueError("Not sure how to handle this input")
 
-        def is_num(item):
-            # from https://stackoverflow.com/a/23059703
-            numeric = re.compile(r'(?=.)([+-]?([0-9]*)(\.([0-9]+))?)([eE][+-]?\d+)?')  # noqa
-            match = numeric.match(item)
-            start, stop = match.span()
-            if (stop - start) == len(item):
-                return True
-            else:
-                return False
-
         # sanity check and determine if we have a header or not
         lh = lines[0].strip().split('\t')
-        if len(lh) != 3:
-            raise ValueError("Does not appear to be an adjacency format")
-        elif lh == ['#OTU ID', 'SampleID', 'value']:
-            include_line_zero = False
-        elif is_num(lh[2]):
+        if lh == ['#OTU ID', 'SampleID', 'value']:
+            lines = lines[1:]
+        elif len(lh) != 3 or not _is_float(lh[2]):
             # allow anything for columns 1 and 2, but test that column 3 is
             # numeric
-            include_line_zero = True
-        else:
             raise ValueError("Does not appear to be an adjacency format")
 
-        if not include_line_zero:
-            lines = lines[1:]
-
         # extract the entities
-        observations = []
-        samples = []
-        values = []
-        for line in lines:
-            parts = line.split('\t')
-            assert len(parts) == 3
-            observations.append(parts[0])
-            samples.append(parts[1])
-            values.append(float(parts[2]))
+        entries = [line.split('\t') for line in lines]
+        assert all(len(entry) == 3 for entry in entries)
+        observations, samples, values = zip(*entries)
 
         # determine a stable order and index positioning for the identifiers
         obs_order = sorted(set(observations))
         samp_order = sorted(set(samples))
-        obs_index = {o: i for i, o in enumerate(obs_order)}
-        samp_index = {s: i for i, s in enumerate(samp_order)}
+        obs_index = index_list(obs_order)
+        samp_index = index_list(samp_order)
 
-        # fill the matrix
-        row = np.array([obs_index[obs] for obs in observations], dtype=int)
-        col = np.array([samp_index[samp] for samp in samples], dtype=int)
-        data = np.asarray(values)
-        mat = coo_matrix((data, (row, col)))
-
-        return Table(mat, obs_order, samp_order)
+        coo = Coo.from_triplets([obs_index[obs] for obs in observations],
+                                [samp_index[samp] for samp in samples],
+                                [float(v) for v in values],
+                                (len(obs_order), len(samp_order)))
+        return Table(coo, obs_order, samp_order)
 
     @staticmethod
     def from_tsv(lines, obs_mapping, sample_mapping,
@@ -5112,6 +4103,7 @@ html
         >>> func = lambda x : x
         >>> test_table = Table.from_tsv(tsv_fh, None, None, func)
         """
+        warn_deprecated_format('TSV')
         (sample_ids, obs_ids, data, t_md,
          t_md_name) = Table._extract_data_from_tsv(lines, **kwargs)
 
@@ -5174,112 +4166,55 @@ html
 
         .. shownumpydoc
         """
-        def isfloat(value):
-            # see https://stackoverflow.com/a/20929881
-            try:
-                float(value)
-                return True
-            except ValueError:
-                return False
-
-        if not isinstance(lines, list):
-            try:
-                hasattr(lines, 'seek')
-            except AttributeError:
-                raise RuntimeError(
-                    "Input needs to support seek or be indexable")
-
-        # find header, the first line that is not empty and does not start
-        # with a #
-        header = False
-        list_index = 0
-        data_start = 0
-        for line in lines:
-            if not line.strip():
-                continue
-            if not line.startswith('#'):
-                # Covers the case where the first line is the header
-                # and there is no indication of it (no comment character)
-                if not header:
-                    header = line.rstrip().split(delim)[1:]
-                    data_start = list_index + 1
-                else:
-                    data_start = list_index
-                break
-            list_index += 1
-            header = line.strip().split(delim)[1:]
-
-        # If the first line is the header, then we need to get the data lines
-        # line for the "last column" check
-        if isinstance(lines, list):
-            value_checks = lines[data_start:]
-        else:
-            lines.seek(0)
-            for index in range(0, data_start):
-                lines.readline()
-            value_checks = [line for line in lines]
-
-        # attempt to determine if the last column is non-numeric, ie, metadata
-        last_values = [line.rsplit(delim, 1)[-1].strip()
-                       for line in value_checks]
-        last_column_is_numeric = all([isfloat(i) for i in last_values])
-
-        # determine sample ids
-        if last_column_is_numeric or data_start == 0:
-            md_name = None
-            metadata = None
-            samp_ids = header[:]
-        else:
-            md_name = header[-1]
-            metadata = []
-            samp_ids = header[:-1]
-
-        data = []
-        obs_ids = []
-        row_number = 0
-
-        # Go back to the beginning if it is a file:
         if hasattr(lines, 'seek'):
             lines.seek(0)
-            for index in range(0, data_start):
-                line = lines.readline()
-        else:
-            lines = lines[data_start:]
+        lines = list(lines)
 
-        for lineno, line in enumerate(lines, data_start):
+        # find header, the first line that is not empty and does not start
+        # with a #, unless there are comments, in which case it's the last one
+        header = []
+        data_start = 0
+        for lineno, line in enumerate(lines):
             if not line.strip():
                 continue
             if line.startswith('#'):
+                header = line.strip().split(delim)[1:]
                 continue
+            data_start = lineno
+            if not header:
+                header = line.rstrip().split(delim)[1:]
+                data_start += 1
+            break
 
-            fields = line.split(delim)
-            fields[-1] = fields[-1].strip()
-            obs_ids.append(fields[0])
+        rows = []
+        for lineno, line in enumerate(lines[data_start:], data_start):
+            if line.strip() and not line.startswith('#'):
+                fields = line.split(delim)
+                fields[-1] = fields[-1].strip()
+                rows.append((lineno, fields))
 
-            if last_column_is_numeric:
-                try:
-                    values = list(map(dtype, fields[1:]))
-                except ValueError:
-                    badval, badidx = _identify_bad_value(dtype, fields[1:])
-                    msg = "Invalid value on line %d, column %d, value %s"
-                    raise TypeError(msg % (lineno, badidx+1, badval))
-            else:
-                try:
-                    values = list(map(dtype, fields[1:-1]))
-                except ValueError:
-                    badval, badidx = _identify_bad_value(dtype, fields[1:])
-                    msg = "Invalid value on line %d, column %d, value %s"
-                    raise TypeError(msg % (lineno, badidx+1, badval))
+        # if the last column is non-numeric, then it's metadata
+        if all(_is_float(fields[-1]) for _, fields in rows):
+            samp_ids, md_name, metadata = header, None, None
+            values_end = None
+        else:
+            samp_ids, md_name = header[:-1], header[-1]
+            metadata = [fields[-1] if md_parse is None
+                        else md_parse(fields[-1]) for _, fields in rows]
+            values_end = -1
 
-                if md_parse is not None:
-                    metadata.append(md_parse(fields[-1]))
-                else:
-                    metadata.append(fields[-1])
-            for column_number in range(0, len(values)):
-                if values[column_number] != dtype(0):
-                    data.append([row_number, column_number,
-                                 values[column_number]])
-            row_number += 1
+        data = []
+        for row_number, (lineno, fields) in enumerate(rows):
+            try:
+                values = [dtype(v) for v in fields[1:values_end]]
+            except ValueError:
+                badval, badidx = _identify_bad_value(dtype, fields[1:])
+                raise TypeError("Invalid value on line %d, column %d, value %s"
+                                % (lineno, badidx+1, badval))
+            data.extend([row_number, column_number, value]
+                        for column_number, value in enumerate(values)
+                        if value != 0)
+        obs_ids = [fields[0] for _, fields in rows]
         return samp_ids, obs_ids, data, metadata, md_name
 
     def to_tsv(self, header_key=None, header_value=None,
@@ -5337,257 +4272,3 @@ html
                                    metadata_formatter,
                                    observation_column_name,
                                    direct_io=direct_io)
-
-
-def coo_arrays_to_sparse(data, dtype=np.float64, shape=None):
-    """Map directly on to the coo_matrix constructor
-
-    Parameters
-    ----------
-    data : tuple
-        data must be (values, (rows, cols))
-    dtype : type, optional
-        Defaults to ``np.float64``
-    shape : tuple or ``None``, optional
-        Defaults to ``None``. If `shape` is ``None``, shape will be determined
-        automatically from `data`.
-    """
-    if shape is None:
-        values, (rows, cols) = data
-        n_rows = max(rows) + 1
-        n_cols = max(cols) + 1
-    else:
-        n_rows, n_cols = shape
-
-    # coo_matrix allows zeros to be added as data, and this affects
-    # nnz, items, and iteritems. Clean them out here, as this is
-    # the only time these zeros can creep in.
-    # Note: coo_matrix allows duplicate entries; the entries will
-    # be summed when converted. Not really sure how we want to
-    # handle this generally within BIOM- I'm okay with leaving it
-    # as undefined behavior for now.
-    matrix = coo_matrix(data, shape=(n_rows, n_cols), dtype=dtype)
-    matrix = matrix.tocsr()
-    matrix.eliminate_zeros()
-    return matrix
-
-
-def list_list_to_sparse(data, dtype=float, shape=None):
-    """Convert a list of lists into a scipy.sparse matrix.
-
-    Parameters
-    ----------
-    data : iterable of iterables
-        `data` should be in the format [[row, col, value], ...]
-    dtype : type, optional
-        defaults to ``float``
-    shape : tuple or ``None``, optional
-        Defaults to ``None``. If `shape` is ``None``, shape will be determined
-        automatically from `data`.
-
-    Returns
-    -------
-    scipy.csr_matrix
-        The newly generated matrix
-    """
-    rows, cols, values = zip(*data)
-
-    if shape is None:
-        n_rows = max(rows) + 1
-        n_cols = max(cols) + 1
-    else:
-        n_rows, n_cols = shape
-
-    matrix = coo_matrix((values, (rows, cols)), shape=(n_rows, n_cols),
-                        dtype=dtype)
-    matrix = matrix.tocsr()
-    matrix.eliminate_zeros()
-    return matrix
-
-
-def nparray_to_sparse(data, dtype=float):
-    """Convert a numpy array to a scipy.sparse matrix.
-
-    Parameters
-    ----------
-    data : numpy.array
-        The data to convert into a sparse matrix
-    dtype : type, optional
-        Defaults to ``float``. The type of data to be represented.
-
-    Returns
-    -------
-    scipy.csr_matrix
-        The newly generated matrix
-    """
-    if data.shape == (0,):
-        # an empty vector. Note, this short circuit is necessary as calling
-        # csr_matrix([], shape=(0, 0), dtype=dtype) will result in a matrix
-        # has a shape of (1, 0).
-        return csr_matrix((0, 0), dtype=dtype)
-    elif data.shape in ((1, 0), (0, 1)) and data.size == 0:
-        # an empty matrix. This short circuit is necessary for the same reason
-        # as the empty vector. While a (1, 0) matrix is _empty_, this does
-        # confound code that assumes that (1, 0) means there might be metadata
-        # or IDs associated with that singular row
-        return csr_matrix((0, 0), dtype=dtype)
-    elif len(data.shape) == 1:
-        # a vector
-        shape = (1, data.shape[0])
-    else:
-        shape = data.shape
-
-    matrix = coo_matrix(data, shape=shape, dtype=dtype)
-    matrix = matrix.tocsr()
-    matrix.eliminate_zeros()
-    return matrix
-
-
-def list_nparray_to_sparse(data, dtype=float):
-    """Takes a list of numpy arrays and creates a scipy.sparse matrix.
-
-    Parameters
-    ----------
-    data : iterable of numpy.array
-        The data to convert into a sparse matrix
-    dtype : type, optional
-        Defaults to ``float``. The type of data to be represented.
-
-    Returns
-    -------
-    scipy.csr_matrix
-        The newly generated matrix
-    """
-    matrix = coo_matrix(data, shape=(len(data), len(data[0])), dtype=dtype)
-    matrix = matrix.tocsr()
-    matrix.eliminate_zeros()
-    return matrix
-
-
-def list_sparse_to_sparse(data, dtype=float):
-    """Takes a list of scipy.sparse matrices and creates a scipy.sparse mat.
-
-    Parameters
-    ----------
-    data : iterable of scipy.sparse matrices
-        The data to convert into a sparse matrix
-    dtype : type, optional
-        Defaults to ``float``. The type of data to be represented.
-
-    Returns
-    -------
-    scipy.csr_matrix
-        The newly generated matrix
-    """
-    if isspmatrix(data[0]):
-        if data[0].shape[0] > data[0].shape[1]:
-            n_cols = len(data)
-            n_rows = data[0].shape[0]
-        else:
-            n_rows = len(data)
-            n_cols = data[0].shape[1]
-    else:
-        all_keys = flatten([d.keys() for d in data])
-        n_rows = max(all_keys, key=itemgetter(0))[0] + 1
-        n_cols = max(all_keys, key=itemgetter(1))[1] + 1
-        if n_rows > n_cols:
-            n_cols = len(data)
-        else:
-            n_rows = len(data)
-
-    data = vstack(data)
-    matrix = coo_matrix(data, shape=(n_rows, n_cols),
-                        dtype=dtype)
-    matrix = matrix.tocsr()
-    matrix.eliminate_zeros()
-    return matrix
-
-
-def list_dict_to_sparse(data, dtype=float):
-    """Takes a list of dict {(row,col):val} and creates a scipy.sparse mat.
-
-    Parameters
-    ----------
-    data : iterable of dicts
-        The data to convert into a sparse matrix
-    dtype : type, optional
-        Defaults to ``float``. The type of data to be represented.
-
-    Returns
-    -------
-    scipy.csr_matrix
-        The newly generated matrix
-    """
-    if isspmatrix(data[0]):
-        if data[0].shape[0] > data[0].shape[1]:
-            is_col = True
-            n_cols = len(data)
-            n_rows = data[0].shape[0]
-        else:
-            is_col = False
-            n_rows = len(data)
-            n_cols = data[0].shape[1]
-    else:
-        all_keys = flatten([d.keys() for d in data])
-        n_rows = max(all_keys, key=itemgetter(0))[0] + 1
-        n_cols = max(all_keys, key=itemgetter(1))[1] + 1
-        if n_rows > n_cols:
-            is_col = True
-            n_cols = len(data)
-        else:
-            is_col = False
-            n_rows = len(data)
-
-    rows = []
-    cols = []
-    vals = []
-    for row_idx, row in enumerate(data):
-        for (row_val, col_idx), val in row.items():
-            if is_col:
-                # transpose
-                rows.append(row_val)
-                cols.append(row_idx)
-                vals.append(val)
-            else:
-                rows.append(row_idx)
-                cols.append(col_idx)
-                vals.append(val)
-
-    matrix = coo_matrix((vals, (rows, cols)), shape=(n_rows, n_cols),
-                        dtype=dtype)
-    matrix = matrix.tocsr()
-    matrix.eliminate_zeros()
-    return matrix
-
-
-def dict_to_sparse(data, dtype=float, shape=None):
-    """Takes a dict {(row,col):val} and creates a scipy.sparse matrix.
-
-    Parameters
-    ----------
-    data : dict
-        The data to convert into a sparse matrix
-    dtype : type, optional
-        Defaults to ``float``. The type of data to be represented.
-
-    Returns
-    -------
-    scipy.csr_matrix
-        The newly generated matrix
-    """
-    if shape is None:
-        n_rows = max(data.keys(), key=itemgetter(0))[0] + 1
-        n_cols = max(data.keys(), key=itemgetter(1))[1] + 1
-    else:
-        n_rows, n_cols = shape
-
-    rows = []
-    cols = []
-    vals = []
-    for (r, c), v in data.items():
-        rows.append(r)
-        cols.append(c)
-        vals.append(v)
-
-    return coo_arrays_to_sparse((vals, (rows, cols)),
-                                shape=(n_rows, n_cols), dtype=dtype)

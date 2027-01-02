@@ -93,12 +93,12 @@ def _test_sampsize(t):
 
 def _test_obsdup(t):
     """Check if there are duplicate observations"""
-    return t.shape[0] != len(set(t.ids(axis='observation')))
+    return t.shape[0] != len(set(t.ids(axis='observation').tolist()))
 
 
 def _test_sampdup(t):
     """Check if there are duplicate samples"""
-    return t.shape[1] != len(set(t.ids(axis='sample')))
+    return t.shape[1] != len(set(t.ids(axis='sample').tolist()))
 
 
 def _test_obsmdsize(t):

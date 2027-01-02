@@ -9,7 +9,6 @@
 
 import biom.util
 import biom.parse
-import h5py
 
 
 def write_biom_table(table, fmt, filepath):
@@ -26,6 +25,4 @@ def write_biom_table(table, fmt, filepath):
             f.write(table)
             f.write('\n')
     else:
-
-        with h5py.File(filepath, 'w') as f:
-            table.to_hdf5(f, biom.parse.generatedby())
+        biom.parse.save_table(table, filepath)

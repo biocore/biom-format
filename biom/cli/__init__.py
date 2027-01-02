@@ -7,6 +7,7 @@
 # ----------------------------------------------------------------------------
 
 
+import warnings
 from importlib import import_module
 
 import click
@@ -25,6 +26,9 @@ def _terribly_handle_brokenpipeerror():
 @click.pass_context
 def cli(ctx):
     ctx.call_on_close(_terribly_handle_brokenpipeerror)
+    # Python hides these by default, except from the code which causes them
+    warnings.filterwarnings('default', 'Support for .* is deprecated',
+                            DeprecationWarning)
 
 
 import_module('biom.cli.table_summarizer')

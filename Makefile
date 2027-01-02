@@ -7,7 +7,7 @@
 # ----------------------------------------------------------------------------
 
 ifeq ($(WITH_DOCTEST), TRUE)
-	TEST_COMMAND = pytest --doctest-modules --doctest-glob='*.pyx'
+	TEST_COMMAND = pytest --doctest-modules
 else
 	TEST_COMMAND = pytest
 endif
@@ -19,7 +19,7 @@ test:
 	sh usage_tests.sh
 
 lint:
-	flake8 biom setup.py --exclude=biom/tests/long_lines.py
+	flake8 biom --exclude=biom/tests/long_lines.py
 
 doc:
 	$(MAKE) -C doc clean html

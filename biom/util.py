@@ -10,27 +10,17 @@
 import os
 import inspect
 from contextlib import contextmanager
-import io
 import codecs
-import functools
 
-from collections import defaultdict
-from os import getenv
-from os.path import abspath, dirname, exists
+from importlib import import_module
+from importlib.util import find_spec
 import re
+import sys
+import warnings
 from hashlib import md5
 from gzip import open as gzip_open
-import h5py
 
-try:
-    H5PY_VLEN_STR = h5py.special_dtype(vlen=str)
-    H5PY_VLEN_UNICODE = h5py.special_dtype(vlen=str)
-
-except ImportError:
-    H5PY_VLEN_STR = None
-    H5PY_VLEN_UNICODE = None
-
-from numpy import mean, median, min, max
+from numpy import dtype, mean, median, min, max
 
 __author__ = "Daniel McDonald"
 __copyright__ = "Copyright 2011-2020, The BIOM Format Development Team"
@@ -42,6 +32,64 @@ __maintainer__ = "Daniel McDonald"
 __email__ = "daniel.mcdonald@colorado.edu"
 __format_version__ = (2, 1)
 __version__ = "2.1.18"
+
+# equal to h5py.string_dtype(), without the need for h5py
+H5PY_VLEN_STR = dtype('O', metadata={'vlen': str})
+
+# what the optional dependencies are called in pyproject.toml
+_EXTRAS = {'h5py': 'hdf5', 'scipy': 'scipy', 'pandas': 'pandas',
+           'anndata': 'anndata'}
+
+
+def import_optional(module, needed_by):
+    """Import a module which biom-format doesn't require
+
+    Parameters
+    ----------
+    module : str
+        The module to import
+    needed_by : str
+        What needs it, for the error message
+
+    Raises
+    ------
+    ImportError
+        If it isn't installed, with how to install it
+    """
+    package = module.split('.')[0]
+    try:
+        return import_module(module)
+    except ModuleNotFoundError as e:
+        if (e.name or '').split('.')[0] != package:
+            raise  # it is installed, but something else is wrong
+        raise ImportError(
+            f"{needed_by} requires {package}, which is not installed. Please "
+            f"install it: pip install 'biom-format[{_EXTRAS[package]}]'"
+        ) from e
+
+
+def have_h5py():
+    """Whether h5py is installed"""
+    return find_spec('h5py') is not None
+
+
+def is_h5py_group(obj):
+    """Whether obj is an h5py.Group or h5py.File, without importing h5py"""
+    h5py = sys.modules.get('h5py')
+    return h5py is not None and isinstance(obj, h5py.Group)
+
+
+def warn_deprecated_format(name):
+    """Warn that a file format is deprecated, at the caller of biom-format"""
+    frame = sys._getframe(1)
+    stacklevel = 2
+    while frame.f_back is not None and \
+            frame.f_globals.get('__name__', '').split('.')[0] == 'biom':
+        frame = frame.f_back
+        stacklevel += 1
+    warnings.warn(f"Support for {name} is deprecated, and will be removed in "
+                  "a future version of biom-format. Please use BIOM-Format "
+                  "2.1 (HDF5).", DeprecationWarning, stacklevel=stacklevel - 1)
 
 
 def generate_subsamples(table, n, axis='sample', by_id=False):
@@ -202,105 +250,6 @@ def index_list(item):
     return {id_: idx for idx, id_ in enumerate(item)}
 
 
-def load_biom_config():
-    """Returns biom-format configuration read in from file.
-
-    This function is ported from QIIME (http://www.qiime.org), previously named
-    load_qiime_config. QIIME is a GPL project, but we obtained permission from
-    the authors of this function to port it to the BIOM Format project (and
-    keep it under BIOM's BSD license).
-    """
-    biom_config_fps = []
-    biom_project_dir = get_biom_project_dir()
-    biom_config_fps.append(biom_project_dir + '/support_files/biom_config')
-
-    biom_config_env_fp = getenv('BIOM_CONFIG_FP')
-    if biom_config_env_fp:
-        biom_config_fps.append(biom_config_env_fp)
-
-    home_dir = getenv('HOME')
-    if home_dir:
-        biom_config_home_fp = home_dir + '/.biom_config'
-        biom_config_fps.append(biom_config_home_fp)
-
-    biom_config_files = []
-    for biom_config_fp in biom_config_fps:
-        if exists(biom_config_fp):
-            biom_config_files.append(open(biom_config_fp))
-
-    return parse_biom_config_files(biom_config_files)
-
-
-def get_biom_project_dir():
-    """Returns the top-level biom-format directory.
-
-    This function is ported from QIIME (http://www.qiime.org), previously named
-    get_qiime_project_dir. QIIME is a GPL project, but we obtained permission
-    from the authors of this function to port it to the BIOM Format project
-    (and keep it under BIOM's BSD license).
-    """
-    # Get the full path of util.py.
-    current_fp = abspath(__file__)
-
-    # Get the directory containing util.py.
-    current_dir = dirname(current_fp)
-
-    # Get the directory containing that directory.
-    current_dir = dirname(current_dir)
-
-    # Return the directory containing that directory.
-    return dirname(current_dir)
-
-
-def parse_biom_config_files(biom_config_files):
-    """Parses files in (ordered!) list of biom_config_files.
-
-    The order of files must be least important to most important. Values
-    defined in earlier files will be overwritten if the same values are defined
-    in later files.
-
-    This function is ported from QIIME (http://www.qiime.org), previously named
-    parse_qiime_config_files. QIIME is a GPL project, but we obtained
-    permission from the authors of this function to port it to the BIOM Format
-    project (and keep it under BIOM's BSD license).
-    """
-    # The biom_config object is a default dict: if keys are not present, None
-    # is returned.
-    def return_none():
-        return None
-
-    results = defaultdict(return_none)
-    for biom_config_file in biom_config_files:
-        try:
-            results.update(parse_biom_config_file(biom_config_file))
-        except OSError:
-            pass
-
-    return results
-
-
-def parse_biom_config_file(biom_config_file):
-    """Parses lines in a biom_config file.
-
-    This function is ported from QIIME (http://www.qiime.org), previously named
-    parse_qiime_config_file. QIIME is a GPL project, but we obtained permission
-    from the authors of this function to port it to the BIOM Format project
-    (and keep it under BIOM's BSD license).
-    """
-    result = {}
-    for line in biom_config_file:
-        line = line.strip()
-
-        # Ignore blank lines or lines beginning with '#'.
-        if not line or line.startswith('#'):
-            continue
-        fields = line.split()
-        param_id = fields[0]
-        param_value = ' '.join(fields[1:]) or None
-        result[param_id] = param_value
-    return result
-
-
 def compute_counts_per_sample_stats(table, binary_counts=False):
     """Return summary statistics on per-sample observation counts
 
@@ -402,12 +351,11 @@ def biom_open(fp, permission='r'):
     Notes
     -----
     If the file is binary, be sure to pass in a binary mode (append 'b' to
-    the mode); opening a binary file in text mode (e.g., in default mode 'U')
+    the mode); opening a binary file in text mode (e.g., in default mode 'r')
     will have unpredictable results.
 
-    If h5py is available on the system, you cannot use biom_open to create a
-    writable ASCII file handle. You can use it to create writable GZIP handles
-    and HDF5 handles, however.
+    You cannot use biom_open to create a writable ASCII file handle. You can
+    use it to create writable GZIP handles and HDF5 handles, however.
 
     This function is ported from QIIME (http://www.qiime.org), previously named
     qiime_open. QIIME is a GPL project, but we obtained permission from the
@@ -416,8 +364,8 @@ def biom_open(fp, permission='r'):
 
     Raises
     ------
-    RuntimeError
-        If the user tries to parse an HDF5 file without having h5py installed.
+    ImportError
+        If the file is HDF5, and h5py is not installed.
     ValueError
         If the user tries to read an empty file.
 
@@ -425,30 +373,24 @@ def biom_open(fp, permission='r'):
     if permission not in ['r', 'w', 'U', 'rb', 'wb']:
         raise OSError("Unknown mode: %s" % permission)
 
-    mode = permission
+    mode = 'r' if permission == 'U' else permission
 
-    # don't try to open an HDF5 file if H5PY is not installed, this can only
-    # happen if we are reading a file
-    if mode in {'r', 'rb', 'U'}:
+    if mode in {'r', 'rb'}:
         if os.path.getsize(fp) == 0:
             raise ValueError("The file '%s' is empty and can't be parsed" % fp)
-
-    if mode in ['U', 'r', 'rb'] and is_gzip(fp):
-        def opener(fp, mode):  # noqa
-            return codecs.getreader('utf-8')(gzip_open(fp, mode))
-        mode = 'rb' if permission in ['U', 'r'] else permission
-    elif mode in ['w', 'wb'] and str(fp).endswith('.gz'):
-        def opener(fp, mode):  # noqa
-            codecs.getwriter('utf-8')(gzip_open(fp, mode))
-    elif mode in ['U', 'r', 'rb'] and h5py.is_hdf5(fp):
-        opener = h5py.File
-        mode = 'r' if permission == 'U' else permission
-    elif mode == 'w':
-        opener = h5py.File
+        gzipped, hdf5 = is_gzip(fp), is_hdf5_file(fp)
     else:
-        opener = functools.partial(io.open, encoding='utf-8')
+        gzipped = str(fp).endswith('.gz')
+        hdf5 = mode == 'w' and not gzipped
 
-    f = opener(fp, mode)
+    if gzipped:
+        wrap = codecs.getreader if mode in {'r', 'rb'} else codecs.getwriter
+        f = wrap('utf-8')(gzip_open(fp, mode[0] + 'b'))
+    elif hdf5:
+        f = import_optional('h5py', 'An HDF5 file').File(fp, mode[0])
+    else:
+        f = open(fp, mode, encoding=None if 'b' in mode else 'utf-8')
+
     try:
         yield f
     finally:

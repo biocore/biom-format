@@ -7,13 +7,14 @@
 # -----------------------------------------------------------------------------
 
 
-import click
-import h5py
+import json
 
+import click
+
+from biom import Table
 from biom.cli import cli
-from biom.parse import (get_axis_indices, direct_slice_data, direct_parse_key,
-                        generatedby)
-from biom.table import Table
+from biom.cli.util import write_biom_table
+from biom.parse import parse_biom_table
 from biom.util import biom_open
 
 
@@ -60,7 +61,7 @@ def subset_table(input_hdf5_fp, input_json_fp, axis, ids, output_fp):
 
     """
     if input_json_fp is not None:
-        with open(input_json_fp) as f:
+        with biom_open(input_json_fp) as f:
             input_json_fp = f.read()
 
     with open(ids) as f:
@@ -70,15 +71,7 @@ def subset_table(input_hdf5_fp, input_json_fp, axis, ids, output_fp):
                 ids.append(line.strip().split('\t')[0])
 
     table, format_ = _subset_table(input_hdf5_fp, input_json_fp, axis, ids)
-
-    if format_ == 'json':
-        with open(output_fp, 'w') as f:
-            for line in table:
-                f.write(line)
-                f.write('\n')
-    else:
-        with h5py.File(output_fp, 'w') as f:
-            table.to_hdf5(f, generatedby())
+    write_biom_table(table, format_, output_fp)
 
 
 def _subset_table(hdf5_biom, json_table_str, axis, ids):
@@ -92,45 +85,10 @@ def _subset_table(hdf5_biom, json_table_str, axis, ids):
         raise ValueError("Can only specify one input table")
 
     if json_table_str is not None:
-        idxs, new_axis_md = get_axis_indices(json_table_str, ids, axis)
-        new_data = direct_slice_data(json_table_str, idxs, axis)
+        json_table = json.loads(json_table_str)
+        table = Table.from_json(json_table)
+        table.table_id = json_table.get('id')  # from_json ignores it
+        return table.filter(ids, axis=axis), 'json'
 
-        # multiple walks over the string. bad form, but easy right now
-        # ...should add a yield_and_ignore parser or something.
-        def subset_generator():
-            yield "{"
-            yield direct_parse_key(json_table_str, "id")
-            yield ","
-            yield direct_parse_key(json_table_str, "format")
-            yield ","
-            yield direct_parse_key(json_table_str, "format_url")
-            yield ","
-            yield direct_parse_key(json_table_str, "type")
-            yield ","
-            yield direct_parse_key(json_table_str, "generated_by")
-            yield ","
-            yield direct_parse_key(json_table_str, "date")
-            yield ","
-            yield direct_parse_key(json_table_str, "matrix_type")
-            yield ","
-            yield direct_parse_key(json_table_str, "matrix_element_type")
-            yield ","
-            yield new_data
-            yield ","
-            yield new_axis_md
-            yield ","
-
-            if axis == "observation":
-                yield direct_parse_key(json_table_str, "columns")
-            else:
-                yield direct_parse_key(json_table_str, "rows")
-            yield "}"
-
-        format_ = 'json'
-        table = subset_generator()
-    else:
-        with biom_open(hdf5_biom) as f:
-            table = Table.from_hdf5(f, ids=ids, axis=axis)
-        format_ = 'hdf5'
-
-    return table, format_
+    with biom_open(hdf5_biom) as f:
+        return parse_biom_table(f, ids=ids, axis=axis), 'hdf5'
