@@ -76,6 +76,8 @@ class WithoutOptionalTests(TestCase):
         for extra, f in (('scipy', lambda: self.table.matrix_data),
                          ('scipy', lambda: self.table.data('s1', dense=False)),
                          ('pandas', lambda: self.table.to_dataframe()),
+                         ('pandas', lambda: example_table
+                          .metadata_to_dataframe('sample')),
                          ('anndata', lambda: self.table.to_anndata()),
                          ('hdf5', lambda: biom_open(self.path,
                                                     'w').__enter__())):

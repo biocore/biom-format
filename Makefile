@@ -16,7 +16,7 @@ endif
 
 test:
 	$(TEST_COMMAND)
-	sh usage_tests.sh
+	bash usage_tests.sh
 
 lint:
 	flake8 biom --exclude=biom/tests/long_lines.py

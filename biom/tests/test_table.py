@@ -36,8 +36,7 @@ np.random.seed(1234)
 
 
 try:
-    import anndata
-    anndata.__version__
+    import anndata  # noqa
     HAVE_ANNDATA = True
 except ImportError:
     HAVE_ANNDATA = False

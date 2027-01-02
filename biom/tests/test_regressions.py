@@ -229,6 +229,20 @@ class TableContractTests(TestCase):
             example_table.copy()
             self.assertEqual(gc.isenabled(), state)
 
+    def test_metadata_of_different_lengths_to_dataframe(self):
+        # what follows a shorter list was put in the wrong column
+        t = Table(np.array([[1], [2], [3]]), ['a', 'b', 'c'], ['s'],
+                  [{'taxonomy': ['k', 'p'], 'x': 'xa'},
+                   {'taxonomy': ['k'], 'x': 'xb'}, {'y': 'yc'}])
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')  # pandas 4 requires equal lengths
+            obs = t.metadata_to_dataframe('observation')
+        self.assertEqual(obs.columns.tolist(),
+                         ['taxonomy_0', 'taxonomy_1', 'x', 'y'])
+        self.assertEqual(obs.fillna('-').to_numpy().tolist(),
+                         [['k', 'p', 'xa', '-'], ['k', '-', 'xb', '-'],
+                          ['-', '-', '-', 'yc']])
+
     def test_collapse_by_mapping(self):
         t = Table(np.array([[1, 2, 4]]), ['o'], ['a', 'b', 'c'])
         exp = t.collapse(lambda i, m: 'y' if i == 'c' else 'x', norm=False)

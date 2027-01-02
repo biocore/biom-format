@@ -36,6 +36,7 @@ Bug fixes:
 * `collapse` returned an inconsistent table if every group was smaller than `min_group_size`.
 * `biom_open` can write `.gz` files.
 * `parse_biom_table` raises `UnknownAxisError` for an unknown axis.
+* `Table.metadata_to_dataframe` put values in the wrong column if they followed a list, such as a taxonomy, shorter than that of other IDs.
 * A trailing blank line in a tab-delimited table caused its last sample to be taken for metadata.
 * Loading a BIOM 2.0 file says that the format is not supported. It never was.
 

@@ -3650,38 +3650,27 @@ html
         O1   Bacteria     Firmicutes
         O2   Bacteria  Bacteroidetes
         """
-        import pandas as pd
+        pd = import_optional('pandas', 'Table.metadata_to_dataframe')
         md = self.metadata(axis=axis)
         if md is None:
             raise KeyError("%s does not have metadata" % axis)
 
-        mcols = []
-        for test in md:
-            columns = []
-            expand = {}
-            for key, value in test.items():
-                if isinstance(value, (tuple, list)):
-                    expand[key] = True
-                    for idx in range(len(value)):
-                        columns.append("%s_%d" % (key, idx))
-                else:
-                    expand[key] = False
-                    columns.append(key)
-            if len(columns) > len(mcols):
-                mcols = columns
-
         rows = []
         for m in md:
-            row = []
+            row = {}
             for key, value in m.items():
-                if expand[key]:
-                    for v in value:
-                        row.append(v)
+                if isinstance(value, (tuple, list)):
+                    row.update((f"{key}_{i}", v) for i, v in enumerate(value))
                 else:
-                    row.append(value)
+                    row[key] = value
             rows.append(row)
 
-        return pd.DataFrame(rows, index=self.ids(axis=axis), columns=mcols)
+        # in the order of the most complete metadata
+        columns = dict.fromkeys(max(rows, key=len, default=()))
+        for row in rows:
+            columns.update(dict.fromkeys(row))
+        return pd.DataFrame(rows, index=self.ids(axis=axis),
+                            columns=list(columns))
 
     def to_hdf5(self, h5grp, generated_by, compress=True, format_fs=None,
                 creation_date=None):
